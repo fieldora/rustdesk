@@ -178,7 +178,9 @@ jobs:
           Push-Location libs/portable
           python3 ./generate.py -f ../../rustdesk -o . -e ../../rustdesk/rustdesk.exe
           Pop-Location
-          Copy-Item libs/portable/target/release/rustdesk-portable-packer.exe ./PivotalFSM-Remote-1.5.3-x86_64.exe
+          $packerExe = @("target/release/rustdesk-portable-packer.exe", "libs/portable/target/release/rustdesk-portable-packer.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $packerExe) { throw "rustdesk-portable-packer.exe not found" }
+          Copy-Item $packerExe ./PivotalFSM-Remote-1.5.3-x86_64.exe
           Compress-Archive -Path ./rustdesk/* -DestinationPath ./PivotalFSM-Remote-1.5.3-x86_64-portable.zip
 
       - name: Upload PivotalFSM Remote artifacts
