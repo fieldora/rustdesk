@@ -1296,6 +1296,9 @@ fn get_api_server_(api: String, custom: String) -> String {
     }
     let s0 = get_custom_rendezvous_server(custom);
     if !s0.is_empty() {
+        if s0 == "rustdesk.agfsm.com" {
+            return "https://rustdesk.agfsm.com".to_owned();
+        }
         let s = crate::increase_port(&s0, -2);
         if s == s0 {
             let s = if hbb_common::is_ipv6_str(&s) && !s.starts_with('[') {
@@ -1308,7 +1311,7 @@ fn get_api_server_(api: String, custom: String) -> String {
             return format!("http://{}", s);
         }
     }
-    "https://admin.rustdesk.com".to_owned()
+    "https://rustdesk.agfsm.com".to_owned()
 }
 
 #[inline]
