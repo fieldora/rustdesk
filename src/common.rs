@@ -1296,8 +1296,8 @@ fn get_api_server_(api: String, custom: String) -> String {
     }
     let s0 = get_custom_rendezvous_server(custom);
     if !s0.is_empty() {
-        if s0 == "rustdesk.agfsm.com" {
-            return "https://rustdesk.agfsm.com".to_owned();
+        if s0 == "remote.pivotalfsm.com" {
+            return "https://remote.pivotalfsm.com".to_owned();
         }
         let s = crate::increase_port(&s0, -2);
         if s == s0 {
@@ -1311,7 +1311,7 @@ fn get_api_server_(api: String, custom: String) -> String {
             return format!("http://{}", s);
         }
     }
-    "https://rustdesk.agfsm.com".to_owned()
+    "https://remote.pivotalfsm.com".to_owned()
 }
 
 #[inline]
