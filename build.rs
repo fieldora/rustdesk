@@ -107,4 +107,5 @@ fn main() {
         build_android_ifaddrs();
     }
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=PIVOTAL_CLIENT_MODE");
 }

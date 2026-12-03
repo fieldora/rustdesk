@@ -1,4 +1,4 @@
-name: Build PivotalFSM Remote (Windows x64)
+name: Build PivotalFSM Remote (Windows & macOS)
 
 on:
   workflow_dispatch:
@@ -14,8 +14,10 @@ permissions:
 env:
   SCITER_RUST_VERSION: "1.75"
   RUST_VERSION: "1.75"
+  MAC_RUST_VERSION: "1.81"
   LLVM_VERSION: "15.0.6"
   FLUTTER_VERSION: "3.24.5"
+  FLUTTER_MACOS_ARM_VERSION: "3.44.9"
   VCPKG_BINARY_SOURCES: "clear;x-gha,readwrite"
   VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
   VCPKG_CMAKE_VERSION: "4.3.0"
@@ -125,16 +127,12 @@ jobs:
           head -n 100 "${VCPKG_ROOT}/buildtrees/ffmpeg/build-x64-windows-static-rel-out.log" || true
         shell: bash
 
-      - name: Build PivotalFSM Remote
+      - name: Fetch Windows virtual display & printer runtime helpers
         run: |
-          python3 .\build.py --portable --flutter --skip-portable-pack --hwcodec --vram
-          mv ./flutter/build/windows/x64/runner/Release ./rustdesk
-
           Invoke-WebRequest -Uri https://github.com/rustdesk-org/rdev/releases/download/usbmmidd_v2/usbmmidd_v2.zip -OutFile usbmmidd_v2.zip
           Expand-Archive usbmmidd_v2.zip -DestinationPath .
           Remove-Item -Path usbmmidd_v2\Win32 -Recurse
           Remove-Item -Path "usbmmidd_v2\deviceinstaller64.exe", "usbmmidd_v2\deviceinstaller.exe", "usbmmidd_v2\usbmmidd.bat"
-          mv -Force .\usbmmidd_v2 ./rustdesk
 
           try {
             Invoke-WebRequest -Uri https://github.com/rustdesk/hbb_common/releases/download/driver/rustdesk_printer_driver_v4-1.4.zip -OutFile rustdesk_printer_driver_v4-1.4.zip
@@ -147,57 +145,259 @@ jobs:
             $downloadsum_adapter = Get-FileHash -Path printer_driver_adapter.zip -Algorithm SHA256
             if ($checksum_driver -eq $downloadsum_driver.Hash -and $checksum_adapter -eq $downloadsum_adapter.Hash) {
                 Expand-Archive rustdesk_printer_driver_v4-1.4.zip -DestinationPath .
-                mkdir ./rustdesk/drivers
-                mv -Force .\rustdesk_printer_driver_v4-1.4 ./rustdesk/drivers/RustDeskPrinterDriver
                 Expand-Archive printer_driver_adapter.zip -DestinationPath .
-                mv -Force .\printer_driver_adapter.dll ./rustdesk
             }
           } catch {
               Write-Host "Ignore printer driver download error."
           }
 
-      - name: Copy Runner.res for portable packer
-        continue-on-error: true
-        shell: bash
-        run: |
-          runner_res=$(find . -name "Runner.res");
-          if [ "$runner_res" != "" ]; then
-            cp "$runner_res" ./libs/portable/Runner.res;
-            ls -l ./libs/portable/Runner.res;
-          fi
-
       - name: Download RustDeskTempTopMostWindow artifacts
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: topmostwindow-artifacts-x64
-          path: "./rustdesk"
+          path: "./topmostwindow-cache"
 
-      - name: Pack single-file EXE and portable ZIP
+      - name: Install portable packer Python dependencies
+        run: pip3 install -r libs/portable/requirements.txt
+
+      - name: Build Agent / Full Edition (Windows x64)
+        env:
+          PIVOTAL_CLIENT_MODE: agent
         run: |
-          pip3 install -r libs/portable/requirements.txt
+          python3 .\build.py --portable --flutter --skip-portable-pack --hwcodec --vram
+          if (Test-Path ./rustdesk) { Remove-Item -Recurse -Force ./rustdesk }
+          mv ./flutter/build/windows/x64/runner/Release ./rustdesk
+          Copy-Item -Recurse -Force ./usbmmidd_v2 ./rustdesk/usbmmidd_v2
+          if (Test-Path ./rustdesk_printer_driver_v4-1.4) {
+            mkdir ./rustdesk/drivers -Force | Out-Null
+            Copy-Item -Recurse -Force ./rustdesk_printer_driver_v4-1.4 ./rustdesk/drivers/RustDeskPrinterDriver
+          }
+          if (Test-Path ./printer_driver_adapter.dll) {
+            Copy-Item -Force ./printer_driver_adapter.dll ./rustdesk/
+          }
+          Copy-Item -Recurse -Force ./topmostwindow-cache/* ./rustdesk/
+          $runnerRes = Get-ChildItem -Recurse -Filter Runner.res -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($runnerRes) { Copy-Item -Force $runnerRes.FullName ./libs/portable/Runner.res }
+
           Push-Location libs/portable
           python3 ./generate.py -f ../../rustdesk -o . -e ../../rustdesk/rustdesk.exe
           Pop-Location
           $packerExe = @("target/release/rustdesk-portable-packer.exe", "libs/portable/target/release/rustdesk-portable-packer.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
-          if (-not $packerExe) { throw "rustdesk-portable-packer.exe not found" }
-          Copy-Item $packerExe ./PivotalFSM-Remote-1.5.3-x86_64.exe
-          Compress-Archive -Path ./rustdesk/* -DestinationPath ./PivotalFSM-Remote-1.5.3-x86_64-portable.zip
+          if (-not $packerExe) { throw "rustdesk-portable-packer.exe not found (agent)" }
+          Copy-Item $packerExe "./PivotalFSM-Remote-${{ env.VERSION }}-x86_64.exe"
+          Compress-Archive -Path ./rustdesk/* -DestinationPath "./PivotalFSM-Remote-${{ env.VERSION }}-x86_64-portable.zip" -Force
 
-      - name: Upload PivotalFSM Remote artifacts
+      - name: Build Quick Support Edition (Windows x64)
+        env:
+          PIVOTAL_CLIENT_MODE: quick-support
+        run: |
+          if (Test-Path ./rustdesk) { Remove-Item -Recurse -Force ./rustdesk }
+          python3 .\build.py --portable --flutter --skip-portable-pack --hwcodec --vram
+          mv ./flutter/build/windows/x64/runner/Release ./rustdesk
+          Copy-Item -Recurse -Force ./usbmmidd_v2 ./rustdesk/usbmmidd_v2
+          Copy-Item -Recurse -Force ./topmostwindow-cache/* ./rustdesk/
+          $runnerRes = Get-ChildItem -Recurse -Filter Runner.res -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($runnerRes) { Copy-Item -Force $runnerRes.FullName ./libs/portable/Runner.res }
+
+          Push-Location libs/portable
+          python3 ./generate.py -f ../../rustdesk -o . -e ../../rustdesk/rustdesk.exe
+          Pop-Location
+          $packerExe = @("target/release/rustdesk-portable-packer.exe", "libs/portable/target/release/rustdesk-portable-packer.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $packerExe) { throw "rustdesk-portable-packer.exe not found (quick-support)" }
+          Copy-Item $packerExe "./PivotalFSM-QuickSupport-${{ env.VERSION }}-x86_64.exe"
+
+      - name: Upload PivotalFSM Windows artifacts
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: pivotalfsm-remote-windows-x86_64
+          name: pivotalfsm-windows-x86_64
           path: |
-            PivotalFSM-Remote-1.5.3-x86_64.exe
-            PivotalFSM-Remote-1.5.3-x86_64-portable.zip
+            PivotalFSM-Remote-${{ env.VERSION }}-x86_64.exe
+            PivotalFSM-Remote-${{ env.VERSION }}-x86_64-portable.zip
+            PivotalFSM-QuickSupport-${{ env.VERSION }}-x86_64.exe
+
+  build-macos:
+    name: PivotalFSM Remote (macOS ${{ matrix.job.arch }})
+    needs: [generate-bridge]
+    runs-on: ${{ matrix.job.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        job:
+          - {
+              target: x86_64-apple-darwin,
+              os: macos-15-intel,
+              extra-build-args: "",
+              arch: x86_64,
+              vcpkg-triplet: x64-osx,
+            }
+          - {
+              target: aarch64-apple-darwin,
+              os: macos-15,
+              extra-build-args: "--screencapturekit",
+              arch: aarch64,
+              vcpkg-triplet: arm64-osx,
+            }
+    steps:
+      - name: Export GitHub Actions cache environment variables
+        uses: actions/github-script@d7906e4ad0b1822421a7e6a35d5ca353c962f410 # v6
+        with:
+          script: |
+            core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
+            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
+
+      - name: Checkout source code
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          submodules: recursive
+
+      - name: Install build runtime
+        run: |
+          brew install llvm create-dmg
+          if command -v pkg-config &>/dev/null; then
+              echo "pkg-config is already installed"
+          else
+              brew install pkg-config
+          fi
+
+      - name: Install NASM 2.16.03
+        run: |
+          wget https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/macosx/nasm-2.16.03-macosx.zip
+          unzip nasm-2.16.03-macosx.zip
+          sudo cp nasm-2.16.03/nasm /usr/local/bin/nasm
+          nasm --version
+
+      - name: Install flutter
+        uses: subosito/flutter-action@2783a3f08e1baf891508463f8c6653c258246225 # v2.12.0
+        with:
+          channel: "stable"
+          flutter-version: ${{ matrix.job.arch == 'aarch64' && env.FLUTTER_MACOS_ARM_VERSION || env.FLUTTER_VERSION }}
+
+      - name: Keep CocoaPods for Flutter 3.44 (arm64)
+        if: ${{ matrix.job.arch == 'aarch64' }}
+        run: flutter config --no-enable-swift-package-manager
+
+      - name: Patch flutter (x86_64)
+        if: ${{ matrix.job.arch == 'x86_64' }}
+        run: |
+          cd $(dirname $(dirname $(which flutter)))
+          if [[ "3.24.5" == ${{env.FLUTTER_VERSION}} ]]; then
+            git apply ${{ github.workspace }}/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff
+          fi
+
+      - name: Workaround for flutter frame scheduling issue
+        shell: bash
+        run: |
+          cd "$(dirname "$(which flutter)")"
+          sed -i -e 's/_setFramesEnabledState(false);/\/\/_setFramesEnabledState(false);/g' ../packages/flutter/lib/src/scheduler/binding.dart
+
+      - name: Patch RustDesk sources for Flutter 3.44 (arm64)
+        if: ${{ matrix.job.arch == 'aarch64' }}
+        shell: bash
+        run: |
+          brew install gnu-sed
+          export PATH="$(brew --prefix gnu-sed)/libexec/gnubin:$PATH"
+          bash .github/patches/apply_flutter_3.44_source_patches.sh
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: ${{ env.MAC_RUST_VERSION }}
+          targets: ${{ matrix.job.target }}
+          components: "rustfmt"
+
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          prefix-key: ${{ matrix.job.os }}
+
+      - name: Restore bridge files
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ${{ matrix.job.arch == 'aarch64' && 'bridge-artifact-flutter-3.44' || 'bridge-artifact' }}
+          path: ./
+
+      - name: Setup vcpkg with Github Actions binary cache
+        uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2 # v11
+        with:
+          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+          doNotCache: false
+
+      - name: Install vcpkg dependencies
+        run: |
+          if ! $VCPKG_ROOT/vcpkg \
+            install \
+            --x-install-root="$VCPKG_ROOT/installed"; then
+            find "${VCPKG_ROOT}/" -name "*.log" | while read -r _1; do
+              echo "$_1:"
+              echo "======"
+              cat "$_1"
+              echo "======"
+              echo ""
+            done
+            exit 1
+          fi
+
+      - name: Configure macOS deployment target (arm64)
+        if: ${{ matrix.job.target == 'aarch64-apple-darwin' }}
+        shell: bash
+        run: |
+          MIN_MACOS_VERSION="12.3"
+          sed -i -e "s/MACOSX_DEPLOYMENT_TARGET\=[0-9]*.[0-9]*/MACOSX_DEPLOYMENT_TARGET=${MIN_MACOS_VERSION}/" build.py
+          sed -i -e "s/platform :osx, '.*'/platform :osx, '${MIN_MACOS_VERSION}'/" flutter/macos/Podfile
+          sed -i -e "s/osx_minimum_system_version = \"[0-9]*.[0-9]*\"/osx_minimum_system_version = \"${MIN_MACOS_VERSION}\"/" Cargo.toml
+          sed -i -e "s/MACOSX_DEPLOYMENT_TARGET = [0-9]*.[0-9]*;/MACOSX_DEPLOYMENT_TARGET = ${MIN_MACOS_VERSION};/" flutter/macos/Runner.xcodeproj/project.pbxproj
+          echo "MACOSX_DEPLOYMENT_TARGET=${MIN_MACOS_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Build Agent DMG (macOS ${{ matrix.job.arch }})
+        env:
+          PIVOTAL_CLIENT_MODE: agent
+        shell: bash
+        run: |
+          ./build.py --flutter --hwcodec --unix-file-copy-paste ${{ matrix.job.extra-build-args }}
+          APP_PATH="$(find ./flutter/build/macos/Build/Products/Release -maxdepth 1 -name '*.app' | head -n 1)"
+          APP_NAME="$(basename "$APP_PATH")"
+          CREATE_DMG="$(readlink -f "$(command -v create-dmg)")"
+          sed -i -e 's/MAXIMUM_UNMOUNTING_ATTEMPTS=3/MAXIMUM_UNMOUNTING_ATTEMPTS=7/' "$CREATE_DMG"
+          create-dmg --icon "$APP_NAME" 200 190 --hide-extension "$APP_NAME" --window-size 800 400 --app-drop-link 600 185 "PivotalFSM-Remote-${{ env.VERSION }}-${{ matrix.job.arch }}.dmg" "$APP_PATH"
+
+      - name: Build Quick Support DMG (macOS ${{ matrix.job.arch }})
+        env:
+          PIVOTAL_CLIENT_MODE: quick-support
+        shell: bash
+        run: |
+          rm -rf ./flutter/build/macos/Build/Products/Release/*.app || true
+          ./build.py --flutter --hwcodec --unix-file-copy-paste ${{ matrix.job.extra-build-args }}
+          APP_PATH="$(find ./flutter/build/macos/Build/Products/Release -maxdepth 1 -name '*.app' | head -n 1)"
+          APP_NAME="$(basename "$APP_PATH")"
+          create-dmg --icon "$APP_NAME" 200 190 --hide-extension "$APP_NAME" --window-size 800 400 --app-drop-link 600 185 "PivotalFSM-QuickSupport-${{ env.VERSION }}-${{ matrix.job.arch }}.dmg" "$APP_PATH"
+
+      - name: Upload PivotalFSM macOS artifacts
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: pivotalfsm-macos-${{ matrix.job.arch }}
+          path: |
+            PivotalFSM-Remote-${{ env.VERSION }}-${{ matrix.job.arch }}.dmg
+            PivotalFSM-QuickSupport-${{ env.VERSION }}-${{ matrix.job.arch }}.dmg
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-windows-x64, build-macos]
+    if: ${{ always() && inputs.create_release && (needs.build-windows-x64.result == 'success' || needs.build-macos.result == 'success') }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          path: ./release-assets
+          merge-multiple: true
+
+      - name: List downloaded release assets
+        run: ls -lh ./release-assets
 
       - name: Publish GitHub Release
-        if: ${{ inputs.create_release }}
         uses: softprops/action-gh-release@de2c0eb89ae2a093876385947365aca7b0e5f844 # v1
         with:
-          tag_name: pivotalfsm-1.5.3
-          name: PivotalFSM Remote 1.5.3
+          tag_name: pivotalfsm-${{ env.VERSION }}
+          name: PivotalFSM Remote ${{ env.VERSION }}
           prerelease: false
-          files: |
-            PivotalFSM-Remote-1.5.3-x86_64.exe
-            PivotalFSM-Remote-1.5.3-x86_64-portable.zip
+          make_latest: true
+          files: ./release-assets/*

@@ -92,6 +92,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
       buildTip(context),
       if (!isOutgoingOnly) buildIDBoard(context),
       if (!isOutgoingOnly) buildPasswordBoard(context),
+      if (!isOutgoingOnly) buildPivotalSupportActions(context),
       FutureBuilder<Widget>(
         future: Future.value(
             Obx(() => buildHelpCards(stateGlobal.updateUrl.value))),
@@ -382,6 +383,86 @@ class _DesktopHomePageState extends State<DesktopHomePage>
             ),
           ),
         ],
+      ),
+    );
+  }
+
+  Widget buildPivotalSupportActions(BuildContext context) {
+    final isIncomingOnly = bind.isIncomingOnly();
+    return ChangeNotifierProvider.value(
+      value: gFFI.serverModel,
+      child: Consumer<ServerModel>(
+        builder: (context, model, child) {
+          final rawId = model.serverId.text.trim();
+          final cleanId = rawId.replaceAll(RegExp(r'\s+'), '');
+          final showOneTime = model.approveMode != 'click' &&
+              model.verificationMethod != kUsePermanentPassword;
+          final pwd = model.serverPasswd.text.trim();
+
+          return Padding(
+            padding: const EdgeInsets.only(left: 20.0, right: 16.0, bottom: 8.0),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                OutlinedButton.icon(
+                  onPressed: cleanId.isEmpty
+                      ? null
+                      : () {
+                          final buffer = StringBuffer('Support ID: $rawId');
+                          if (showOneTime && pwd.isNotEmpty) {
+                            buffer.write('\nOne-time Password: $pwd');
+                          }
+                          Clipboard.setData(
+                              ClipboardData(text: buffer.toString()));
+                          showToast(translate('Copied'));
+                        },
+                  icon: const Icon(Icons.copy_all_outlined, size: 16),
+                  label: Text(
+                    translate('Copy Support Code'),
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontSize: 12),
+                  ),
+                  style: OutlinedButton.styleFrom(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                  ),
+                ),
+                if (isIncomingOnly) ...[
+                  const SizedBox(height: 6),
+                  ElevatedButton.icon(
+                    onPressed: cleanId.isEmpty
+                        ? null
+                        : () async {
+                            final uri = Uri.parse(
+                                'https://app.pivotalfsm.com/agent_support?id=${Uri.encodeComponent(cleanId)}');
+                            await launchUrl(uri,
+                                mode: LaunchMode.externalApplication);
+                          },
+                    icon: const Icon(Icons.send_outlined, size: 16),
+                    label: Text(
+                      translate('Send ID to Support'),
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 12),
+                    ),
+                    style: ElevatedButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 10, vertical: 8),
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    'Closing this window immediately ends remote access.',
+                    textAlign: TextAlign.center,
+                    style: Theme.of(context)
+                        .textTheme
+                        .bodySmall
+                        ?.copyWith(fontSize: 11),
+                  ),
+                ],
+              ],
+            ),
+          );
+        },
       ),
     );
   }

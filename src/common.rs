@@ -2509,7 +2509,90 @@ pub fn rustdesk_interval(i: Interval) -> ThrottledInterval {
     ThrottledInterval::new(i)
 }
 
+fn build_advanced_settings_maps() -> (
+    HashMap<String, &'static &'static str>,
+    HashMap<String, &'static &'static str>,
+    HashMap<String, &'static &'static str>,
+    HashMap<String, &'static &'static str>,
+) {
+    let mut map_display_settings = HashMap::new();
+    for s in keys::KEYS_DISPLAY_SETTINGS {
+        map_display_settings.insert(s.replace("_", "-"), s);
+    }
+    let mut map_local_settings = HashMap::new();
+    for s in keys::KEYS_LOCAL_SETTINGS {
+        map_local_settings.insert(s.replace("_", "-"), s);
+    }
+    let mut map_settings = HashMap::new();
+    for s in keys::KEYS_SETTINGS {
+        map_settings.insert(s.replace("_", "-"), s);
+    }
+    let mut buildin_settings = HashMap::new();
+    for s in keys::KEYS_BUILDIN_SETTINGS {
+        buildin_settings.insert(s.replace("_", "-"), s);
+    }
+    (
+        map_display_settings,
+        map_local_settings,
+        map_settings,
+        buildin_settings,
+    )
+}
+
+/// Applies compile-time PivotalFSM build profile defaults/hard-locks before loading
+/// any optional sidecar `custom.txt` override.
+fn apply_pivotalfsm_builtin_profile() {
+    let mode = option_env!("PIVOTAL_CLIENT_MODE").unwrap_or("agent");
+    let (
+        map_display_settings,
+        map_local_settings,
+        map_settings,
+        buildin_settings,
+    ) = build_advanced_settings_maps();
+
+    if mode == "quick-support" {
+        {
+            let mut hard = config::HARD_SETTINGS.write().unwrap();
+            hard.insert("conn-type".to_owned(), "incoming".to_owned());
+            hard.insert("disable-settings".to_owned(), "Y".to_owned());
+            hard.insert("disable-account".to_owned(), "Y".to_owned());
+            hard.insert("disable-ab".to_owned(), "Y".to_owned());
+            hard.insert("disable-tcp-listen".to_owned(), "Y".to_owned());
+            hard.insert("disable-installation".to_owned(), "Y".to_owned());
+        }
+        read_custom_client_advanced_settings(
+            json!({
+                "allow-only-conn-window-open": "Y",
+                "approve-mode": "both",
+                "verification-method": "use-temporary-password",
+                "allow-auto-disconnect": "Y",
+                "auto-disconnect-timeout": "30",
+                "enable-lan-discovery": "N"
+            }),
+            &map_display_settings,
+            &map_local_settings,
+            &map_settings,
+            &buildin_settings,
+            true,
+        );
+    } else {
+        read_custom_client_advanced_settings(
+            json!({
+                "allow-auto-disconnect": "Y",
+                "auto-disconnect-timeout": "30",
+                "enable-record-session": "Y"
+            }),
+            &map_display_settings,
+            &map_local_settings,
+            &map_settings,
+            &buildin_settings,
+            false,
+        );
+    }
+}
+
 pub fn load_custom_client() {
+    apply_pivotalfsm_builtin_profile();
     #[cfg(debug_assertions)]
     if let Ok(data) = std::fs::read_to_string("./custom.txt") {
         read_custom_client(data.trim());
@@ -2634,22 +2717,12 @@ pub fn read_custom_client(config: &str) {
         }
     }
 
-    let mut map_display_settings = HashMap::new();
-    for s in keys::KEYS_DISPLAY_SETTINGS {
-        map_display_settings.insert(s.replace("_", "-"), s);
-    }
-    let mut map_local_settings = HashMap::new();
-    for s in keys::KEYS_LOCAL_SETTINGS {
-        map_local_settings.insert(s.replace("_", "-"), s);
-    }
-    let mut map_settings = HashMap::new();
-    for s in keys::KEYS_SETTINGS {
-        map_settings.insert(s.replace("_", "-"), s);
-    }
-    let mut buildin_settings = HashMap::new();
-    for s in keys::KEYS_BUILDIN_SETTINGS {
-        buildin_settings.insert(s.replace("_", "-"), s);
-    }
+    let (
+        map_display_settings,
+        map_local_settings,
+        map_settings,
+        buildin_settings,
+    ) = build_advanced_settings_maps();
     if let Some(default_settings) = data.remove("default-settings") {
         read_custom_client_advanced_settings(
             default_settings,
