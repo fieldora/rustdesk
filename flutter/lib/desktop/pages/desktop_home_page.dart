@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:convert';
-import 'dart:math';
 
 import 'package:auto_size_text/auto_size_text.dart';
 import 'package:flutter/material.dart';
@@ -60,9 +59,6 @@ class _DesktopHomePageState extends State<DesktopHomePage>
   String? _pivotalQueuedId;
   bool _pivotalSubmittingId = false;
   String? _pivotalSendError;
-  bool _pivotalReconnectEnabled = false;
-  bool _pivotalTogglingReconnect = false;
-  String? _pivotalReconnectCode;
 
   @override
   Widget build(BuildContext context) {
@@ -396,18 +392,6 @@ class _DesktopHomePageState extends State<DesktopHomePage>
     );
   }
 
-  String _generateReconnectCode() {
-    const upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
-    const lower = 'abcdefghjkmnpqrstuvwxyz';
-    const digits = '23456789';
-    final rng = Random.secure();
-    String pick(String chars, int count) => List.generate(
-          count,
-          (_) => chars[rng.nextInt(chars.length)],
-        ).join();
-    return 'Pv${pick(digits, 4)}${pick(upper, 2)}${pick(lower, 2)}';
-  }
-
   Future<void> _sendSupportIdDirect(
     String cleanId,
     bool isIncomingOnly,
@@ -445,10 +429,8 @@ class _DesktopHomePageState extends State<DesktopHomePage>
         if (_pivotalCompanyName.trim().isNotEmpty)
           'companyName': _pivotalCompanyName.trim(),
         'notes': isIncomingOnly
-            ? 'Sent from PivotalFSM QuickSupport (click-to-accept)'
-            : (_pivotalReconnectEnabled
-                ? 'Sent from PivotalFSM Remote (after-hours reconnect ON)'
-                : 'Sent from PivotalFSM Remote (full agent)'),
+            ? 'Sent from PivotalFSM QuickSupport'
+            : 'Sent from PivotalFSM Remote',
       };
       req.add(utf8.encode(jsonEncode(payload)));
       final resp = await req.close().timeout(const Duration(seconds: 12));
@@ -552,56 +534,6 @@ class _DesktopHomePageState extends State<DesktopHomePage>
     }
   }
 
-  Future<void> _enableAfterHoursReconnect(ServerModel model) async {
-    if (_pivotalTogglingReconnect) return;
-    setState(() => _pivotalTogglingReconnect = true);
-    try {
-      final code = _generateReconnectCode();
-      final ok = await bind.mainSetPermanentPasswordWithResult(password: code);
-      if (!ok) {
-        showToast(translate('Failed'));
-        return;
-      }
-      await model.setVerificationMethod(kUseBothPasswords);
-      await model.setApproveMode('both');
-      if (mounted) {
-        setState(() {
-          _pivotalReconnectEnabled = true;
-          _pivotalReconnectCode = code;
-        });
-      }
-      showToast('After-Hours Reconnect enabled');
-    } finally {
-      if (mounted) {
-        setState(() => _pivotalTogglingReconnect = false);
-      }
-    }
-  }
-
-  Future<void> _disableAfterHoursReconnect(ServerModel model) async {
-    if (_pivotalTogglingReconnect) return;
-    setState(() => _pivotalTogglingReconnect = true);
-    try {
-      final ok = await bind.mainSetPermanentPasswordWithResult(password: "");
-      if (!ok) {
-        showToast(translate('Failed'));
-        return;
-      }
-      await model.setApproveMode('click');
-      if (mounted) {
-        setState(() {
-          _pivotalReconnectEnabled = false;
-          _pivotalReconnectCode = null;
-        });
-      }
-      showToast('After-Hours Reconnect turned off');
-    } finally {
-      if (mounted) {
-        setState(() => _pivotalTogglingReconnect = false);
-      }
-    }
-  }
-
   Widget buildPivotalSupportActions(BuildContext context) {
     final isIncomingOnly = bind.isIncomingOnly();
     return ChangeNotifierProvider.value(
@@ -654,9 +586,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
                           color: const Color(0xFF10B981).withOpacity(0.35)),
                     ),
                     child: Text(
-                      isIncomingOnly
-                          ? 'Sent to PivotalFSM Support — click Accept when your specialist connects.'
-                          : 'Sent to PivotalFSM Support — ready to connect.',
+                      'Sent to PivotalFSM Support — click Accept when your specialist connects.',
                       textAlign: TextAlign.center,
                       style: Theme.of(context)
                           .textTheme
@@ -766,97 +696,6 @@ class _DesktopHomePageState extends State<DesktopHomePage>
                     ),
                   ),
                 ),
-                if (!isIncomingOnly) ...[
-                  const SizedBox(height: 4),
-                  if (!_pivotalReconnectEnabled)
-                    OutlinedButton.icon(
-                      onPressed: cleanId.isEmpty || _pivotalTogglingReconnect
-                          ? null
-                          : () => _enableAfterHoursReconnect(model),
-                      icon: const Icon(Icons.lock_clock_outlined, size: 16),
-                      label: Text(
-                        _pivotalTogglingReconnect
-                            ? 'Enabling...'
-                            : 'Allow After-Hours Reconnect',
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(fontSize: 12),
-                      ),
-                      style: OutlinedButton.styleFrom(
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 10, vertical: 8),
-                      ),
-                    )
-                  else
-                    Container(
-                      padding: const EdgeInsets.all(8),
-                      decoration: BoxDecoration(
-                        color: MyTheme.accent.withOpacity(0.08),
-                        borderRadius: BorderRadius.circular(8),
-                        border:
-                            Border.all(color: MyTheme.accent.withOpacity(0.3)),
-                      ),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          const Text(
-                            'After-Hours Reconnect is ON',
-                            textAlign: TextAlign.center,
-                            style: TextStyle(
-                              fontSize: 11,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                          if (_pivotalReconnectCode != null) ...[
-                            const SizedBox(height: 4),
-                            SelectableText(
-                              'Reconnect Code: $_pivotalReconnectCode',
-                              textAlign: TextAlign.center,
-                              style: const TextStyle(
-                                fontSize: 12,
-                                fontWeight: FontWeight.bold,
-                              ),
-                            ),
-                            const SizedBox(height: 6),
-                            OutlinedButton.icon(
-                              onPressed: cleanId.isEmpty
-                                  ? null
-                                  : () {
-                                      final info =
-                                          'Support ID: $rawId\nReconnect Code: $_pivotalReconnectCode';
-                                      Clipboard.setData(
-                                          ClipboardData(text: info));
-                                      showToast('Reconnect info copied');
-                                    },
-                              icon: const Icon(Icons.copy, size: 14),
-                              label: const Text(
-                                'Copy Reconnect Info',
-                                style: TextStyle(fontSize: 11),
-                              ),
-                              style: OutlinedButton.styleFrom(
-                                padding: const EdgeInsets.symmetric(
-                                    horizontal: 8, vertical: 6),
-                              ),
-                            ),
-                          ],
-                          TextButton(
-                            onPressed: _pivotalTogglingReconnect
-                                ? null
-                                : () => _disableAfterHoursReconnect(model),
-                            style: TextButton.styleFrom(
-                              padding: const EdgeInsets.symmetric(vertical: 2),
-                              minimumSize: const Size(0, 26),
-                            ),
-                            child: Text(
-                              _pivotalTogglingReconnect
-                                  ? 'Turning off...'
-                                  : 'Turn Off Reconnect',
-                              style: const TextStyle(fontSize: 11),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                ],
                 if (isIncomingOnly) ...[
                   const SizedBox(height: 4),
                   Text(
@@ -1189,15 +1028,6 @@ class _DesktopHomePageState extends State<DesktopHomePage>
   @override
   void initState() {
     super.initState();
-    Future.microtask(() async {
-      final isSet =
-          (await bind.mainGetCommon(key: "permanent-password-set")) == "true";
-      if (mounted && _pivotalReconnectEnabled != isSet) {
-        setState(() {
-          _pivotalReconnectEnabled = isSet;
-        });
-      }
-    });
     _updateTimer = periodic_immediate(const Duration(seconds: 1), () async {
       await gFFI.serverModel.fetchID();
       final error = await bind.mainGetError();

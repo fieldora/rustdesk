@@ -2578,6 +2578,8 @@ fn apply_pivotalfsm_builtin_profile() {
     } else {
         read_custom_client_advanced_settings(
             json!({
+                "approve-mode": "both",
+                "verification-method": "use-permanent-password",
                 "allow-auto-disconnect": "N",
                 "enable-record-session": "Y"
             }),
