@@ -54,6 +54,9 @@ class _DesktopHomePageState extends State<DesktopHomePage>
   final RxBool _block = false.obs;
 
   final GlobalKey _childKey = GlobalKey();
+  String _pivotalRequesterName = '';
+  String _pivotalCompanyName = '';
+  String? _pivotalQueuedId;
 
   @override
   Widget build(BuildContext context) {
@@ -387,6 +390,176 @@ class _DesktopHomePageState extends State<DesktopHomePage>
     );
   }
 
+  Future<void> _showSendIdDialog(
+    BuildContext context,
+    String cleanId,
+    String rawId,
+    bool isIncomingOnly,
+  ) async {
+    var nameValue = _pivotalRequesterName;
+    var companyValue = _pivotalCompanyName;
+    var submitting = false;
+    String? errorMsg;
+
+    await showDialog<void>(
+      context: context,
+      builder: (dialogCtx) {
+        return StatefulBuilder(
+          builder: (dialogCtx, setDialogState) {
+            return AlertDialog(
+              title: Text(translate('Send ID to Support')),
+              content: SizedBox(
+                width: 340,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Text(
+                      'Support ID: $rawId',
+                      style: const TextStyle(fontWeight: FontWeight.w600),
+                    ),
+                    const SizedBox(height: 12),
+                    TextFormField(
+                      initialValue: nameValue,
+                      enabled: !submitting,
+                      decoration: const InputDecoration(
+                        labelText: 'Your Name (optional)',
+                        isDense: true,
+                      ),
+                      onChanged: (v) => nameValue = v,
+                    ),
+                    const SizedBox(height: 10),
+                    TextFormField(
+                      initialValue: companyValue,
+                      enabled: !submitting,
+                      decoration: const InputDecoration(
+                        labelText: 'Company Name (optional)',
+                        isDense: true,
+                      ),
+                      onChanged: (v) => companyValue = v,
+                    ),
+                    if (errorMsg != null) ...[
+                      const SizedBox(height: 10),
+                      Text(
+                        errorMsg!,
+                        style: TextStyle(
+                          color: Theme.of(dialogCtx).colorScheme.error,
+                          fontSize: 12,
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+              actions: [
+                if (errorMsg != null)
+                  TextButton(
+                    onPressed: submitting
+                        ? null
+                        : () async {
+                            final uri = Uri.parse(
+                                'https://app.pivotalfsm.com/agent_support?id=${Uri.encodeComponent(cleanId)}');
+                            await launchUrl(uri,
+                                mode: LaunchMode.externalApplication);
+                          },
+                    child: const Text('Open in Browser'),
+                  ),
+                TextButton(
+                  onPressed: submitting
+                      ? null
+                      : () => Navigator.of(dialogCtx).pop(),
+                  child: Text(translate('Cancel')),
+                ),
+                ElevatedButton(
+                  onPressed: submitting
+                      ? null
+                      : () async {
+                          setDialogState(() {
+                            submitting = true;
+                            errorMsg = null;
+                          });
+                          final client = HttpClient()
+                            ..connectionTimeout = const Duration(seconds: 12);
+                          try {
+                            final req = await client
+                                .postUrl(Uri.parse(
+                                    'https://app.pivotalfsm.com/api/agent-support/request'))
+                                .timeout(const Duration(seconds: 12));
+                            req.headers.set(
+                                HttpHeaders.contentTypeHeader,
+                                'application/json; charset=utf-8');
+                            final platformName = Platform.isMacOS
+                                ? 'macos-x64'
+                                : (Platform.isWindows ? 'windows' : 'other');
+                            final payload = <String, dynamic>{
+                              'deviceId': cleanId,
+                              'platform': platformName,
+                              if (nameValue.trim().isNotEmpty)
+                                'requesterName': nameValue.trim(),
+                              if (companyValue.trim().isNotEmpty)
+                                'companyName': companyValue.trim(),
+                              'notes': isIncomingOnly
+                                  ? 'Sent from PivotalFSM QuickSupport (click-to-accept)'
+                                  : 'Sent from PivotalFSM Remote (full agent / unattended)',
+                            };
+                            req.add(utf8.encode(jsonEncode(payload)));
+                            final resp = await req
+                                .close()
+                                .timeout(const Duration(seconds: 12));
+                            final bodyStr = await utf8
+                                .decodeStream(resp)
+                                .timeout(const Duration(seconds: 12));
+                            final decoded = jsonDecode(bodyStr);
+                            final ok = (resp.statusCode == 200 ||
+                                    resp.statusCode == 201) &&
+                                decoded is Map &&
+                                decoded['success'] == true;
+                            if (!ok) {
+                              final msg = decoded is Map &&
+                                      decoded['message'] is String
+                                  ? decoded['message'] as String
+                                  : 'Request failed (HTTP ${resp.statusCode})';
+                              if (dialogCtx.mounted) {
+                                setDialogState(() {
+                                  submitting = false;
+                                  errorMsg = msg;
+                                });
+                              }
+                              return;
+                            }
+                            if (mounted) {
+                              setState(() {
+                                _pivotalRequesterName = nameValue.trim();
+                                _pivotalCompanyName = companyValue.trim();
+                                _pivotalQueuedId = cleanId;
+                              });
+                            }
+                            if (dialogCtx.mounted) {
+                              Navigator.of(dialogCtx).pop();
+                            }
+                            showToast('Support ID sent to PivotalFSM');
+                          } catch (err) {
+                            if (dialogCtx.mounted) {
+                              setDialogState(() {
+                                submitting = false;
+                                errorMsg =
+                                    'Could not reach support queue: $err';
+                              });
+                            }
+                          } finally {
+                            client.close(force: true);
+                          }
+                        },
+                  child: Text(submitting ? 'Sending...' : 'Send to Support'),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+  }
+
   Widget buildPivotalSupportActions(BuildContext context) {
     final isIncomingOnly = bind.isIncomingOnly();
     return ChangeNotifierProvider.value(
@@ -398,6 +571,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
           final showOneTime = model.approveMode != 'click' &&
               model.verificationMethod != kUsePermanentPassword;
           final pwd = model.serverPasswd.text.trim();
+          final isQueued = cleanId.isNotEmpty && _pivotalQueuedId == cleanId;
 
           return Padding(
             padding: const EdgeInsets.only(left: 20.0, right: 16.0, bottom: 8.0),
@@ -427,28 +601,56 @@ class _DesktopHomePageState extends State<DesktopHomePage>
                         const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
                   ),
                 ),
-                if (isIncomingOnly) ...[
+                const SizedBox(height: 6),
+                ElevatedButton.icon(
+                  onPressed: cleanId.isEmpty
+                      ? null
+                      : () => _showSendIdDialog(
+                            context,
+                            cleanId,
+                            rawId,
+                            isIncomingOnly,
+                          ),
+                  icon: Icon(
+                    isQueued ? Icons.check_circle_outline : Icons.send_outlined,
+                    size: 16,
+                  ),
+                  label: Text(
+                    isQueued
+                        ? 'Support ID Queued'
+                        : translate('Send ID to Support'),
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontSize: 12),
+                  ),
+                  style: ElevatedButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 10, vertical: 8),
+                  ),
+                ),
+                if (isQueued) ...[
                   const SizedBox(height: 6),
-                  ElevatedButton.icon(
-                    onPressed: cleanId.isEmpty
-                        ? null
-                        : () async {
-                            final uri = Uri.parse(
-                                'https://app.pivotalfsm.com/agent_support?id=${Uri.encodeComponent(cleanId)}');
-                            await launchUrl(uri,
-                                mode: LaunchMode.externalApplication);
-                          },
-                    icon: const Icon(Icons.send_outlined, size: 16),
-                    label: Text(
-                      translate('Send ID to Support'),
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(fontSize: 12),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 8, vertical: 6),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF10B981).withOpacity(0.12),
+                      borderRadius: BorderRadius.circular(6),
+                      border: Border.all(
+                          color: const Color(0xFF10B981).withOpacity(0.35)),
                     ),
-                    style: ElevatedButton.styleFrom(
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 10, vertical: 8),
+                    child: Text(
+                      isIncomingOnly
+                          ? 'Queued — click Accept when your specialist connects.'
+                          : 'Queued — ready for specialist connection.',
+                      textAlign: TextAlign.center,
+                      style: Theme.of(context)
+                          .textTheme
+                          .bodySmall
+                          ?.copyWith(fontSize: 11),
                     ),
                   ),
+                ],
+                if (isIncomingOnly) ...[
                   const SizedBox(height: 6),
                   Text(
                     'Closing this window immediately ends remote access.',

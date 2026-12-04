@@ -2563,7 +2563,7 @@ fn apply_pivotalfsm_builtin_profile() {
         read_custom_client_advanced_settings(
             json!({
                 "allow-only-conn-window-open": "Y",
-                "approve-mode": "both",
+                "approve-mode": "click",
                 "verification-method": "use-temporary-password",
                 "allow-auto-disconnect": "Y",
                 "auto-disconnect-timeout": "30",
@@ -2578,8 +2578,7 @@ fn apply_pivotalfsm_builtin_profile() {
     } else {
         read_custom_client_advanced_settings(
             json!({
-                "allow-auto-disconnect": "Y",
-                "auto-disconnect-timeout": "30",
+                "allow-auto-disconnect": "N",
                 "enable-record-session": "Y"
             }),
             &map_display_settings,
