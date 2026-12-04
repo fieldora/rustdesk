@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:convert';
+import 'dart:math';
 
 import 'package:auto_size_text/auto_size_text.dart';
 import 'package:flutter/material.dart';
@@ -57,6 +58,11 @@ class _DesktopHomePageState extends State<DesktopHomePage>
   String _pivotalRequesterName = '';
   String _pivotalCompanyName = '';
   String? _pivotalQueuedId;
+  bool _pivotalSubmittingId = false;
+  String? _pivotalSendError;
+  bool _pivotalReconnectEnabled = false;
+  bool _pivotalTogglingReconnect = false;
+  String? _pivotalReconnectCode;
 
   @override
   Widget build(BuildContext context) {
@@ -390,174 +396,210 @@ class _DesktopHomePageState extends State<DesktopHomePage>
     );
   }
 
-  Future<void> _showSendIdDialog(
+  String _generateReconnectCode() {
+    const upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+    const lower = 'abcdefghjkmnpqrstuvwxyz';
+    const digits = '23456789';
+    final rng = Random.secure();
+    String pick(String chars, int count) => List.generate(
+          count,
+          (_) => chars[rng.nextInt(chars.length)],
+        ).join();
+    return 'Pv${pick(digits, 4)}${pick(upper, 2)}${pick(lower, 2)}';
+  }
+
+  Future<void> _sendSupportIdDirect(
+    String cleanId,
+    bool isIncomingOnly,
+  ) async {
+    if (_pivotalSubmittingId || cleanId.isEmpty) return;
+    if (mounted) {
+      setState(() {
+        _pivotalSubmittingId = true;
+        _pivotalSendError = null;
+      });
+    }
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 12);
+    try {
+      final req = await client
+          .postUrl(
+              Uri.parse('https://app.pivotalfsm.com/api/agent-support/request'))
+          .timeout(const Duration(seconds: 12));
+      req.headers.set(
+          HttpHeaders.contentTypeHeader, 'application/json; charset=utf-8');
+      final platformName = Platform.isMacOS
+          ? 'macos-x64'
+          : (Platform.isWindows ? 'windows' : 'other');
+      var hostName = '';
+      try {
+        hostName = Platform.localHostname.trim();
+      } catch (_) {}
+      final effectiveName = _pivotalRequesterName.trim().isNotEmpty
+          ? _pivotalRequesterName.trim()
+          : hostName;
+      final payload = <String, dynamic>{
+        'deviceId': cleanId,
+        'platform': platformName,
+        if (effectiveName.isNotEmpty) 'requesterName': effectiveName,
+        if (_pivotalCompanyName.trim().isNotEmpty)
+          'companyName': _pivotalCompanyName.trim(),
+        'notes': isIncomingOnly
+            ? 'Sent from PivotalFSM QuickSupport (click-to-accept)'
+            : (_pivotalReconnectEnabled
+                ? 'Sent from PivotalFSM Remote (after-hours reconnect ON)'
+                : 'Sent from PivotalFSM Remote (full agent)'),
+      };
+      req.add(utf8.encode(jsonEncode(payload)));
+      final resp = await req.close().timeout(const Duration(seconds: 12));
+      final bodyStr =
+          await utf8.decodeStream(resp).timeout(const Duration(seconds: 12));
+      final decoded = jsonDecode(bodyStr);
+      final ok = (resp.statusCode == 200 || resp.statusCode == 201) &&
+          decoded is Map &&
+          decoded['success'] == true;
+      if (!ok) {
+        final msg = decoded is Map && decoded['message'] is String
+            ? decoded['message'] as String
+            : 'Request failed (HTTP ${resp.statusCode})';
+        if (mounted) {
+          setState(() {
+            _pivotalSubmittingId = false;
+            _pivotalSendError = msg;
+          });
+        }
+        return;
+      }
+      if (mounted) {
+        setState(() {
+          _pivotalSubmittingId = false;
+          _pivotalQueuedId = cleanId;
+          _pivotalSendError = null;
+        });
+      }
+      showToast('Support ID sent to PivotalFSM');
+    } catch (_) {
+      if (mounted) {
+        setState(() {
+          _pivotalSubmittingId = false;
+          _pivotalSendError = 'Could not reach support queue automatically.';
+        });
+      }
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  Future<void> _showOptionalDetailsDialog(
     BuildContext context,
     String cleanId,
-    String rawId,
     bool isIncomingOnly,
   ) async {
     var nameValue = _pivotalRequesterName;
     var companyValue = _pivotalCompanyName;
-    var submitting = false;
-    String? errorMsg;
 
-    await showDialog<void>(
+    final saved = await showDialog<bool>(
       context: context,
       builder: (dialogCtx) {
-        return StatefulBuilder(
-          builder: (dialogCtx, setDialogState) {
-            return AlertDialog(
-              title: Text(translate('Send ID to Support')),
-              content: SizedBox(
-                width: 340,
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Text(
-                      'Support ID: $rawId',
-                      style: const TextStyle(fontWeight: FontWeight.w600),
-                    ),
-                    const SizedBox(height: 12),
-                    TextFormField(
-                      initialValue: nameValue,
-                      enabled: !submitting,
-                      decoration: const InputDecoration(
-                        labelText: 'Your Name (optional)',
-                        isDense: true,
-                      ),
-                      onChanged: (v) => nameValue = v,
-                    ),
-                    const SizedBox(height: 10),
-                    TextFormField(
-                      initialValue: companyValue,
-                      enabled: !submitting,
-                      decoration: const InputDecoration(
-                        labelText: 'Company Name (optional)',
-                        isDense: true,
-                      ),
-                      onChanged: (v) => companyValue = v,
-                    ),
-                    if (errorMsg != null) ...[
-                      const SizedBox(height: 10),
-                      Text(
-                        errorMsg!,
-                        style: TextStyle(
-                          color: Theme.of(dialogCtx).colorScheme.error,
-                          fontSize: 12,
-                        ),
-                      ),
-                    ],
-                  ],
-                ),
-              ),
-              actions: [
-                if (errorMsg != null)
-                  TextButton(
-                    onPressed: submitting
-                        ? null
-                        : () async {
-                            final uri = Uri.parse(
-                                'https://app.pivotalfsm.com/agent_support?id=${Uri.encodeComponent(cleanId)}');
-                            await launchUrl(uri,
-                                mode: LaunchMode.externalApplication);
-                          },
-                    child: const Text('Open in Browser'),
+        return AlertDialog(
+          title: const Text('Optional Contact Info'),
+          content: SizedBox(
+            width: 320,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                TextFormField(
+                  initialValue: nameValue,
+                  decoration: const InputDecoration(
+                    labelText: 'Your Name (optional)',
+                    isDense: true,
                   ),
-                TextButton(
-                  onPressed: submitting
-                      ? null
-                      : () => Navigator.of(dialogCtx).pop(),
-                  child: Text(translate('Cancel')),
+                  onChanged: (v) => nameValue = v,
                 ),
-                ElevatedButton(
-                  onPressed: submitting
-                      ? null
-                      : () async {
-                          setDialogState(() {
-                            submitting = true;
-                            errorMsg = null;
-                          });
-                          final client = HttpClient()
-                            ..connectionTimeout = const Duration(seconds: 12);
-                          try {
-                            final req = await client
-                                .postUrl(Uri.parse(
-                                    'https://app.pivotalfsm.com/api/agent-support/request'))
-                                .timeout(const Duration(seconds: 12));
-                            req.headers.set(
-                                HttpHeaders.contentTypeHeader,
-                                'application/json; charset=utf-8');
-                            final platformName = Platform.isMacOS
-                                ? 'macos-x64'
-                                : (Platform.isWindows ? 'windows' : 'other');
-                            final payload = <String, dynamic>{
-                              'deviceId': cleanId,
-                              'platform': platformName,
-                              if (nameValue.trim().isNotEmpty)
-                                'requesterName': nameValue.trim(),
-                              if (companyValue.trim().isNotEmpty)
-                                'companyName': companyValue.trim(),
-                              'notes': isIncomingOnly
-                                  ? 'Sent from PivotalFSM QuickSupport (click-to-accept)'
-                                  : 'Sent from PivotalFSM Remote (full agent / unattended)',
-                            };
-                            req.add(utf8.encode(jsonEncode(payload)));
-                            final resp = await req
-                                .close()
-                                .timeout(const Duration(seconds: 12));
-                            final bodyStr = await utf8
-                                .decodeStream(resp)
-                                .timeout(const Duration(seconds: 12));
-                            final decoded = jsonDecode(bodyStr);
-                            final ok = (resp.statusCode == 200 ||
-                                    resp.statusCode == 201) &&
-                                decoded is Map &&
-                                decoded['success'] == true;
-                            if (!ok) {
-                              final msg = decoded is Map &&
-                                      decoded['message'] is String
-                                  ? decoded['message'] as String
-                                  : 'Request failed (HTTP ${resp.statusCode})';
-                              if (dialogCtx.mounted) {
-                                setDialogState(() {
-                                  submitting = false;
-                                  errorMsg = msg;
-                                });
-                              }
-                              return;
-                            }
-                            if (mounted) {
-                              setState(() {
-                                _pivotalRequesterName = nameValue.trim();
-                                _pivotalCompanyName = companyValue.trim();
-                                _pivotalQueuedId = cleanId;
-                              });
-                            }
-                            if (dialogCtx.mounted) {
-                              Navigator.of(dialogCtx).pop();
-                            }
-                            showToast('Support ID sent to PivotalFSM');
-                          } catch (err) {
-                            if (dialogCtx.mounted) {
-                              setDialogState(() {
-                                submitting = false;
-                                errorMsg =
-                                    'Could not reach support queue: $err';
-                              });
-                            }
-                          } finally {
-                            client.close(force: true);
-                          }
-                        },
-                  child: Text(submitting ? 'Sending...' : 'Send to Support'),
+                const SizedBox(height: 10),
+                TextFormField(
+                  initialValue: companyValue,
+                  decoration: const InputDecoration(
+                    labelText: 'Company Name (optional)',
+                    isDense: true,
+                  ),
+                  onChanged: (v) => companyValue = v,
                 ),
               ],
-            );
-          },
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogCtx).pop(false),
+              child: Text(translate('Cancel')),
+            ),
+            ElevatedButton(
+              onPressed: () => Navigator.of(dialogCtx).pop(true),
+              child: const Text('Save & Send'),
+            ),
+          ],
         );
       },
     );
+
+    if (saved == true && mounted) {
+      setState(() {
+        _pivotalRequesterName = nameValue.trim();
+        _pivotalCompanyName = companyValue.trim();
+      });
+      await _sendSupportIdDirect(cleanId, isIncomingOnly);
+    }
+  }
+
+  Future<void> _enableAfterHoursReconnect(ServerModel model) async {
+    if (_pivotalTogglingReconnect) return;
+    setState(() => _pivotalTogglingReconnect = true);
+    try {
+      final code = _generateReconnectCode();
+      final ok = await bind.mainSetPermanentPasswordWithResult(password: code);
+      if (!ok) {
+        showToast(translate('Failed'));
+        return;
+      }
+      await model.setVerificationMethod(kUseBothPasswords);
+      await model.setApproveMode('both');
+      if (mounted) {
+        setState(() {
+          _pivotalReconnectEnabled = true;
+          _pivotalReconnectCode = code;
+        });
+      }
+      showToast('After-Hours Reconnect enabled');
+    } finally {
+      if (mounted) {
+        setState(() => _pivotalTogglingReconnect = false);
+      }
+    }
+  }
+
+  Future<void> _disableAfterHoursReconnect(ServerModel model) async {
+    if (_pivotalTogglingReconnect) return;
+    setState(() => _pivotalTogglingReconnect = true);
+    try {
+      final ok = await bind.mainSetPermanentPasswordWithResult(password: "");
+      if (!ok) {
+        showToast(translate('Failed'));
+        return;
+      }
+      await model.setApproveMode('click');
+      if (mounted) {
+        setState(() {
+          _pivotalReconnectEnabled = false;
+          _pivotalReconnectCode = null;
+        });
+      }
+      showToast('After-Hours Reconnect turned off');
+    } finally {
+      if (mounted) {
+        setState(() => _pivotalTogglingReconnect = false);
+      }
+    }
   }
 
   Widget buildPivotalSupportActions(BuildContext context) {
@@ -578,53 +620,26 @@ class _DesktopHomePageState extends State<DesktopHomePage>
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                OutlinedButton.icon(
-                  onPressed: cleanId.isEmpty
-                      ? null
-                      : () {
-                          final buffer = StringBuffer('Support ID: $rawId');
-                          if (showOneTime && pwd.isNotEmpty) {
-                            buffer.write('\nOne-time Password: $pwd');
-                          }
-                          Clipboard.setData(
-                              ClipboardData(text: buffer.toString()));
-                          showToast(translate('Copied'));
-                        },
-                  icon: const Icon(Icons.copy_all_outlined, size: 16),
-                  label: Text(
-                    translate('Copy Support Code'),
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(fontSize: 12),
-                  ),
-                  style: OutlinedButton.styleFrom(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-                  ),
-                ),
-                const SizedBox(height: 6),
                 ElevatedButton.icon(
-                  onPressed: cleanId.isEmpty
+                  onPressed: cleanId.isEmpty || _pivotalSubmittingId
                       ? null
-                      : () => _showSendIdDialog(
-                            context,
-                            cleanId,
-                            rawId,
-                            isIncomingOnly,
-                          ),
+                      : () => _sendSupportIdDirect(cleanId, isIncomingOnly),
                   icon: Icon(
                     isQueued ? Icons.check_circle_outline : Icons.send_outlined,
                     size: 16,
                   ),
                   label: Text(
-                    isQueued
-                        ? 'Support ID Queued'
-                        : translate('Send ID to Support'),
+                    _pivotalSubmittingId
+                        ? 'Sending...'
+                        : (isQueued
+                            ? 'Sent to PivotalFSM'
+                            : 'Connect Me to Support'),
                     overflow: TextOverflow.ellipsis,
                     style: const TextStyle(fontSize: 12),
                   ),
                   style: ElevatedButton.styleFrom(
                     padding: const EdgeInsets.symmetric(
-                        horizontal: 10, vertical: 8),
+                        horizontal: 10, vertical: 10),
                   ),
                 ),
                 if (isQueued) ...[
@@ -640,8 +655,8 @@ class _DesktopHomePageState extends State<DesktopHomePage>
                     ),
                     child: Text(
                       isIncomingOnly
-                          ? 'Queued — click Accept when your specialist connects.'
-                          : 'Queued — ready for specialist connection.',
+                          ? 'Sent to PivotalFSM Support — click Accept when your specialist connects.'
+                          : 'Sent to PivotalFSM Support — ready to connect.',
                       textAlign: TextAlign.center,
                       style: Theme.of(context)
                           .textTheme
@@ -650,8 +665,200 @@ class _DesktopHomePageState extends State<DesktopHomePage>
                     ),
                   ),
                 ],
-                if (isIncomingOnly) ...[
+                if (_pivotalSendError != null) ...[
                   const SizedBox(height: 6),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 8, vertical: 6),
+                    decoration: BoxDecoration(
+                      color: Theme.of(context)
+                          .colorScheme
+                          .error
+                          .withOpacity(0.1),
+                      borderRadius: BorderRadius.circular(6),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Text(
+                          _pivotalSendError!,
+                          textAlign: TextAlign.center,
+                          style: TextStyle(
+                            color: Theme.of(context).colorScheme.error,
+                            fontSize: 11,
+                          ),
+                        ),
+                        const SizedBox(height: 4),
+                        TextButton(
+                          onPressed: cleanId.isEmpty
+                              ? null
+                              : () async {
+                                  final uri = Uri.parse(
+                                      'https://app.pivotalfsm.com/agent_support?id=${Uri.encodeComponent(cleanId)}');
+                                  await launchUrl(uri,
+                                      mode: LaunchMode.externalApplication);
+                                },
+                          style: TextButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(vertical: 2),
+                            minimumSize: const Size(0, 28),
+                          ),
+                          child: const Text(
+                            'Open in Browser',
+                            style: TextStyle(fontSize: 11),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+                const SizedBox(height: 6),
+                Row(
+                  children: [
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        onPressed: cleanId.isEmpty
+                            ? null
+                            : () {
+                                final buffer =
+                                    StringBuffer('Support ID: $rawId');
+                                if (showOneTime && pwd.isNotEmpty) {
+                                  buffer.write('\nOne-time Password: $pwd');
+                                }
+                                Clipboard.setData(
+                                    ClipboardData(text: buffer.toString()));
+                                showToast(translate('Copied'));
+                              },
+                        icon: const Icon(Icons.copy_all_outlined, size: 15),
+                        label: Text(
+                          translate('Copy Support Code'),
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontSize: 11),
+                        ),
+                        style: OutlinedButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 8, vertical: 7),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                Align(
+                  alignment: Alignment.center,
+                  child: TextButton(
+                    onPressed: cleanId.isEmpty
+                        ? null
+                        : () => _showOptionalDetailsDialog(
+                              context,
+                              cleanId,
+                              isIncomingOnly,
+                            ),
+                    style: TextButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 8, vertical: 2),
+                      minimumSize: const Size(0, 26),
+                    ),
+                    child: Text(
+                      _pivotalCompanyName.isNotEmpty ||
+                              _pivotalRequesterName.isNotEmpty
+                          ? 'Edit name / company'
+                          : 'Add name / company',
+                      style: const TextStyle(fontSize: 11),
+                    ),
+                  ),
+                ),
+                if (!isIncomingOnly) ...[
+                  const SizedBox(height: 4),
+                  if (!_pivotalReconnectEnabled)
+                    OutlinedButton.icon(
+                      onPressed: cleanId.isEmpty || _pivotalTogglingReconnect
+                          ? null
+                          : () => _enableAfterHoursReconnect(model),
+                      icon: const Icon(Icons.lock_clock_outlined, size: 16),
+                      label: Text(
+                        _pivotalTogglingReconnect
+                            ? 'Enabling...'
+                            : 'Allow After-Hours Reconnect',
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 12),
+                      ),
+                      style: OutlinedButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 10, vertical: 8),
+                      ),
+                    )
+                  else
+                    Container(
+                      padding: const EdgeInsets.all(8),
+                      decoration: BoxDecoration(
+                        color: MyTheme.accent.withOpacity(0.08),
+                        borderRadius: BorderRadius.circular(8),
+                        border:
+                            Border.all(color: MyTheme.accent.withOpacity(0.3)),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          const Text(
+                            'After-Hours Reconnect is ON',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          if (_pivotalReconnectCode != null) ...[
+                            const SizedBox(height: 4),
+                            SelectableText(
+                              'Reconnect Code: $_pivotalReconnectCode',
+                              textAlign: TextAlign.center,
+                              style: const TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                            const SizedBox(height: 6),
+                            OutlinedButton.icon(
+                              onPressed: cleanId.isEmpty
+                                  ? null
+                                  : () {
+                                      final info =
+                                          'Support ID: $rawId\nReconnect Code: $_pivotalReconnectCode';
+                                      Clipboard.setData(
+                                          ClipboardData(text: info));
+                                      showToast('Reconnect info copied');
+                                    },
+                              icon: const Icon(Icons.copy, size: 14),
+                              label: const Text(
+                                'Copy Reconnect Info',
+                                style: TextStyle(fontSize: 11),
+                              ),
+                              style: OutlinedButton.styleFrom(
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 8, vertical: 6),
+                              ),
+                            ),
+                          ],
+                          TextButton(
+                            onPressed: _pivotalTogglingReconnect
+                                ? null
+                                : () => _disableAfterHoursReconnect(model),
+                            style: TextButton.styleFrom(
+                              padding: const EdgeInsets.symmetric(vertical: 2),
+                              minimumSize: const Size(0, 26),
+                            ),
+                            child: Text(
+                              _pivotalTogglingReconnect
+                                  ? 'Turning off...'
+                                  : 'Turn Off Reconnect',
+                              style: const TextStyle(fontSize: 11),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                ],
+                if (isIncomingOnly) ...[
+                  const SizedBox(height: 4),
                   Text(
                     'Closing this window immediately ends remote access.',
                     textAlign: TextAlign.center,
@@ -982,6 +1189,15 @@ class _DesktopHomePageState extends State<DesktopHomePage>
   @override
   void initState() {
     super.initState();
+    Future.microtask(() async {
+      final isSet =
+          (await bind.mainGetCommon(key: "permanent-password-set")) == "true";
+      if (mounted && _pivotalReconnectEnabled != isSet) {
+        setState(() {
+          _pivotalReconnectEnabled = isSet;
+        });
+      }
+    });
     _updateTimer = periodic_immediate(const Duration(seconds: 1), () async {
       await gFFI.serverModel.fetchID();
       final error = await bind.mainGetError();
