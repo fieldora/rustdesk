@@ -2576,10 +2576,15 @@ fn apply_pivotalfsm_builtin_profile() {
             true,
         );
     } else {
+        // Every incoming connection must be accepted by a click on the dealer's
+        // screen. Locked as an override so it cannot be switched to password access.
+        config::OVERWRITE_SETTINGS
+            .write()
+            .unwrap()
+            .insert("approve-mode".to_owned(), "click".to_owned());
         read_custom_client_advanced_settings(
             json!({
-                "approve-mode": "both",
-                "verification-method": "use-permanent-password",
+                "approve-mode": "click",
                 "allow-auto-disconnect": "N",
                 "enable-record-session": "Y"
             }),
