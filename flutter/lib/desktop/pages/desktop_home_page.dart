@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:convert';
+import 'dart:math';
 
 import 'package:auto_size_text/auto_size_text.dart';
 import 'package:flutter/material.dart';
@@ -392,6 +393,34 @@ class _DesktopHomePageState extends State<DesktopHomePage>
     );
   }
 
+  /// Local option recording the Support ID whose saved password PivotalFSM
+  /// already holds. While it matches the current ID the password is never
+  /// regenerated or sent again, so it stays the same.
+  static const String _kPivotalSavedPasswordDevice =
+      'pivotalfsm-saved-password-device';
+
+  /// 20 random letters and digits (about 119 bits) from a secure source.
+  static String _generatePivotalSupportPassword() {
+    const alphabet =
+        'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
+    final rng = Random.secure();
+    return List.generate(20, (_) => alphabet[rng.nextInt(alphabet.length)])
+        .join();
+  }
+
+  /// Full Installer only: the first time this computer asks for support, set a
+  /// random permanent password and return it so it can be sent to PivotalFSM
+  /// once. Returns null when one was already sent for this Support ID, or when
+  /// the password could not be set (then only the ID is sent).
+  Future<String?> _preparePivotalSavedPassword(String cleanId) async {
+    if (bind.mainGetLocalOption(key: _kPivotalSavedPasswordDevice) == cleanId) {
+      return null;
+    }
+    final password = _generatePivotalSupportPassword();
+    final ok = await bind.mainSetPermanentPasswordWithResult(password: password);
+    return ok ? password : null;
+  }
+
   Future<void> _sendSupportIdDirect(
     String cleanId,
     bool isIncomingOnly,
@@ -403,6 +432,8 @@ class _DesktopHomePageState extends State<DesktopHomePage>
         _pivotalSendError = null;
       });
     }
+    final savedPassword =
+        isIncomingOnly ? null : await _preparePivotalSavedPassword(cleanId);
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 12);
     try {
@@ -431,6 +462,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
         'notes': isIncomingOnly
             ? 'Sent from PivotalFSM QuickSupport'
             : 'Sent from PivotalFSM Remote',
+        if (savedPassword != null) 'password': savedPassword,
       };
       req.add(utf8.encode(jsonEncode(payload)));
       final resp = await req.close().timeout(const Duration(seconds: 12));
@@ -451,6 +483,10 @@ class _DesktopHomePageState extends State<DesktopHomePage>
           });
         }
         return;
+      }
+      if (savedPassword != null && decoded['passwordSaved'] == true) {
+        await bind.mainSetLocalOption(
+            key: _kPivotalSavedPasswordDevice, value: cleanId);
       }
       if (mounted) {
         setState(() {
