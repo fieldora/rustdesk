@@ -676,6 +676,7 @@ pub async fn start_server(is_server: bool, no_server: bool) {
     });
 
     if is_server {
+        crate::pivotal_diagnostics::start_background_poller();
         #[cfg(windows)]
         if !crate::is_server() {
             if let Err(err) = start_gui_ipc().await {
