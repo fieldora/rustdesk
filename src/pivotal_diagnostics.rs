@@ -255,6 +255,17 @@ fn is_safe_windows_path(p: &str) -> bool {
     })
 }
 
+fn is_safe_cleanup_path(p: &str) -> bool {
+    if !is_safe_windows_path(p) {
+        return false;
+    }
+    let norm = p.trim().trim_end_matches('\\').to_ascii_lowercase();
+    norm == r"c:\programdata\pivotalfsm\migration"
+        || norm.starts_with(r"c:\programdata\pivotalfsm\migration\")
+        || norm == r"c:\pivotalmigration"
+        || norm.starts_with(r"c:\pivotalmigration\")
+}
+
 fn is_safe_sql_ident(s: &str, allow_backslash: bool) -> bool {
     let trimmed = s.trim();
     if trimmed.is_empty() || trimmed.len() > 128 {
@@ -520,7 +531,7 @@ foreach ($inst in $instances) {
             let export_path = params
                 .get("exportPath")
                 .and_then(|v| v.as_str())
-                .unwrap_or(r"C:\PivotalMigration");
+                .unwrap_or(r"C:\ProgramData\PivotalFSM\Migration");
             if !is_safe_windows_path(export_path) {
                 return Err("exportPath failed local Windows path validation".to_string());
             }
@@ -776,6 +787,46 @@ foreach ($f in $items) {
 "#;
             run_powershell(script, &[("PIVOTAL_VERIFY_PATH", export_path)], 300)
         }
+        "positrak_cleanup" => {
+            let export_path = params
+                .get("exportPath")
+                .and_then(|v| v.as_str())
+                .unwrap_or(r"C:\ProgramData\PivotalFSM\Migration");
+            if !is_safe_cleanup_path(export_path) {
+                return Err(
+                    "positrak_cleanup is restricted to C:\\ProgramData\\PivotalFSM\\Migration or C:\\PivotalMigration"
+                        .to_string(),
+                );
+            }
+            let script = r#"
+$ErrorActionPreference = 'Stop'
+$root = $env:PIVOTAL_CLEANUP_PATH
+if (-not (Test-Path -LiteralPath $root)) {
+  [PSCustomObject]@{ hostname=$env:COMPUTERNAME; target='positrak_cleanup'; exportPath=$root; existed=$false; removed=$false; removedFileCount=0; freedMB=0 } | ConvertTo-Json -Depth 4 -Compress
+  exit 0
+}
+$cur = $root
+while ($cur -and $cur.Length -gt 3) {
+  if ((Test-Path -LiteralPath $cur) -and ((Get-Item -LiteralPath $cur).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+    throw "Refusing to delete reparse point / symlink: $cur"
+  }
+  $cur = Split-Path -Parent $cur
+}
+$files = @(Get-ChildItem -LiteralPath $root -Recurse -File -ErrorAction SilentlyContinue)
+$totalBytes = ($files | Measure-Object -Property Length -Sum).Sum
+Remove-Item -LiteralPath $root -Recurse -Force
+[PSCustomObject]@{
+  hostname=$env:COMPUTERNAME
+  target='positrak_cleanup'
+  exportPath=$root
+  existed=$true
+  removed=(-not (Test-Path -LiteralPath $root))
+  removedFileCount=$files.Count
+  freedMB=[math]::Round(($totalBytes)/1MB, 2)
+} | ConvertTo-Json -Depth 4 -Compress
+"#;
+            run_powershell(script, &[("PIVOTAL_CLEANUP_PATH", export_path)], 120)
+        }
         "quickbooks" | "pivotal" | "rustdesk" | "all" => {
             let (svc_pats, proc_pats) = match target {
                 "quickbooks" => (
@@ -803,7 +854,11 @@ foreach ($f in $items) {
 #[cfg(not(target_os = "windows"))]
 fn run_unix_check(target: &str, _params: &Value) -> Result<Value, String> {
     match target {
-        "positrak" | "positrak_verify" | "positrak_db_summary" | "positrak_stage_backup" => {
+        "positrak"
+        | "positrak_verify"
+        | "positrak_db_summary"
+        | "positrak_stage_backup"
+        | "positrak_cleanup" => {
             return Err(format!("Target '{}' is only supported on Windows hosts.", target));
         }
         _ => {}
