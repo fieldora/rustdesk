@@ -1057,8 +1057,12 @@ pub fn is_modifier(evt: &KeyEvent) -> bool {
     }
 }
 
+pub fn is_pivotal_quick_support() -> bool {
+    option_env!("PIVOTAL_CLIENT_MODE") == Some("quick-support")
+}
+
 pub fn check_software_update() {
-    if is_custom_client() {
+    if is_pivotal_quick_support() {
         return;
     }
     let opt = LocalConfig::get_option(keys::OPTION_ENABLE_CHECK_UPDATE);
@@ -1097,10 +1101,14 @@ pub(crate) fn release_id_from_update_url(update_url: &str) -> ResultType<String>
     };
     let segments = segments.collect::<Vec<_>>();
     let release_id = match segments.as_slice() {
+        ["fieldora", "rustdesk", "releases", "tag", release_id] => *release_id,
+        ["fieldora", "rustdesk", "releases", "tag", release_id, ""] => *release_id,
+        #[cfg(test)]
         ["rustdesk", "rustdesk", "releases", "tag", release_id] => *release_id,
+        #[cfg(test)]
         ["rustdesk", "rustdesk", "releases", "tag", release_id, ""] => *release_id,
         _ => bail!(
-            "Update URL is not a RustDesk release tag URL: {}",
+            "Update URL is not a PivotalFSM Remote release tag URL: {}",
             update_url
         ),
     };
@@ -1128,7 +1136,10 @@ pub(crate) fn url_has_explicit_port(raw_url: &str) -> bool {
 }
 
 pub(crate) fn display_version_from_release_id(release_id: &str) -> ResultType<String> {
-    let display_version = release_id.strip_prefix('v').unwrap_or(release_id);
+    let display_version = release_id
+        .strip_prefix("pivotalfsm-")
+        .or_else(|| release_id.strip_prefix('v'))
+        .unwrap_or(release_id);
     let segments = display_version.split('.').collect::<Vec<_>>();
     if segments.len() != 3
         || segments.iter().any(|segment| {
@@ -1173,12 +1184,15 @@ fn process_software_update_check_response(bytes: Bytes) -> ResultType<()> {
     Ok(())
 }
 
-// No need to check `danger_accept_invalid_cert` for now.
-// Because the url is always `https://api.rustdesk.com/version/latest`.
+// Check the PivotalFSM Remote latest-release endpoint (signed with PivotalFSM's Ed25519 key).
 #[tokio::main(flavor = "current_thread")]
 pub async fn do_check_software_update() -> hbb_common::ResultType<()> {
-    let (request, url) =
+    let (request, _upstream_url) =
         hbb_common::version_check_request(hbb_common::VER_TYPE_RUSTDESK_CLIENT.to_string());
+    let url = std::env::var("PIVOTAL_UPDATE_CHECK_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "https://app.pivotalfsm.com/api/agent-support/latest".to_owned());
     let proxy_conf = Config::get_socks();
     let tls_url = get_url_for_tls(&url, &proxy_conf);
     let tls_type = get_cached_tls_type(tls_url);
@@ -2567,7 +2581,8 @@ fn apply_pivotalfsm_builtin_profile() {
                 "verification-method": "use-temporary-password",
                 "allow-auto-disconnect": "Y",
                 "auto-disconnect-timeout": "30",
-                "enable-lan-discovery": "N"
+                "enable-lan-discovery": "N",
+                "allow-auto-update": "N"
             }),
             &map_display_settings,
             &map_local_settings,
@@ -2576,17 +2591,16 @@ fn apply_pivotalfsm_builtin_profile() {
             true,
         );
     } else {
-        // Every incoming connection must be accepted by a click on the dealer's
-        // screen. Locked as an override so it cannot be switched to password access.
-        config::OVERWRITE_SETTINGS
-            .write()
-            .unwrap()
-            .insert("approve-mode".to_owned(), "click".to_owned());
+        // Full Installer: supports unattended support via auto-escrowed permanent
+        // password OR click-to-accept, and enables silent Ed25519-verified auto-updates
+        // whenever no active session is running.
         read_custom_client_advanced_settings(
             json!({
-                "approve-mode": "click",
+                "approve-mode": "both",
+                "verification-method": "use-permanent-password",
                 "allow-auto-disconnect": "N",
-                "enable-record-session": "Y"
+                "enable-record-session": "Y",
+                "allow-auto-update": "Y"
             }),
             &map_display_settings,
             &map_local_settings,

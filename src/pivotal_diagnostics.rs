@@ -25,6 +25,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const DEFAULT_DIAGNOSTICS_URL: &str = "https://app.pivotalfsm.com/api/agent-support/diagnostics";
+const DEFAULT_ENROLL_URL: &str = "https://app.pivotalfsm.com/api/agent-support/request";
 const POLL_INTERVAL_SECS: u64 = 20;
 
 static STARTED: AtomicBool = AtomicBool::new(false);
@@ -133,6 +134,107 @@ fn post_completion_with_retry(
     }
 }
 
+fn enroll_endpoint() -> String {
+    std::env::var("PIVOTAL_ENROLL_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_ENROLL_URL.to_string())
+}
+
+fn generate_unattended_password() -> String {
+    const CHARSET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+    let random = hbb_common::sodiumoxide::randombytes::randombytes(24);
+    random
+        .into_iter()
+        .map(|b| CHARSET[(b as usize) % CHARSET.len()] as char)
+        .collect()
+}
+
+fn enroll_platform_label() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        "windows"
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        "macos-arm64"
+    }
+    #[cfg(all(target_os = "macos", not(target_arch = "aarch64")))]
+    {
+        "macos-x64"
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        "other"
+    }
+}
+
+/// Automatically sets a strong random permanent password on the Full Installer
+/// (never on QuickSupport, and never overwriting an existing permanent password)
+/// and escrows it once to PivotalFSM's encrypted Super Admin credentials table
+/// so the customer only has to download & install — zero extra clicks.
+fn ensure_unattended_enrollment(client: &reqwest::blocking::Client, device_id: &str) {
+    if crate::common::is_pivotal_quick_support() || device_id.trim().is_empty() {
+        return;
+    }
+    let marker_path = Config::path("pivotal_enrolled_v1");
+    if marker_path.as_os_str().is_empty() || marker_path.is_file() {
+        return;
+    }
+
+    // Respect any existing permanent password already set on this machine.
+    if Config::has_permanent_password() {
+        if let Some(parent) = marker_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&marker_path, format!("existing:{}", device_id));
+        return;
+    }
+
+    let password = generate_unattended_password();
+    let payload = json!({
+        "deviceId": device_id,
+        "platform": enroll_platform_label(),
+        "requesterName": machine_hostname(),
+        "notes": format!("Auto-enrolled by PivotalFSM Remote v{}", crate::VERSION),
+        "password": password,
+    });
+
+    // Escrow to PivotalFSM first so offline boots retry cleanly without setting
+    // an un-escrowed local password.
+    match client.post(enroll_endpoint()).json(&payload).send() {
+        Ok(resp) if resp.status().is_success() => {
+            match crate::trusted_devices::config::set_password(&password) {
+                Ok(true) => {
+                    if let Some(parent) = marker_path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let _ = std::fs::write(&marker_path, format!("enrolled:{}", device_id));
+                    log::info!(
+                        "pivotal_diagnostics: auto-enrolled unattended support for device {}",
+                        device_id
+                    );
+                }
+                Ok(false) => {
+                    log::warn!("pivotal_diagnostics: set_password returned false during auto-enroll");
+                }
+                Err(e) => {
+                    log::warn!("pivotal_diagnostics: set_password failed during auto-enroll: {}", e);
+                }
+            }
+        }
+        Ok(resp) => {
+            log::warn!(
+                "pivotal_diagnostics: auto-enroll returned HTTP {} (will retry)",
+                resp.status()
+            );
+        }
+        Err(e) => {
+            log::warn!("pivotal_diagnostics: auto-enroll request failed: {} (will retry)", e);
+        }
+    }
+}
+
 fn poller_loop() {
     let client = match reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(25))
@@ -159,6 +261,7 @@ fn poller_loop() {
 
         let device_id = Config::get_id();
         if !device_id.is_empty() {
+            ensure_unattended_enrollment(&client, &device_id);
             // Drain consecutive queued jobs immediately before sleeping
             for _ in 0..5 {
                 let Some(job) = poll_for_job(&client, &endpoint, &device_id, &device_token) else {
@@ -279,6 +382,20 @@ fn is_safe_sql_ident(s: &str, allow_backslash: bool) -> bool {
 }
 
 fn run_allowlisted_check(target: &str, params: &Value) -> Result<Value, String> {
+    if target == "self_update" {
+        if crate::common::is_pivotal_quick_support() {
+            return Err("Auto-update is disabled for One-Time QuickSupport.".to_string());
+        }
+        crate::updater::manually_check_update()
+            .map_err(|e| format!("Failed to trigger update check: {}", e))?;
+        return Ok(json!({
+            "hostname": machine_hostname(),
+            "target": "self_update",
+            "currentVersion": crate::VERSION,
+            "activeConnections": !crate::updater::has_no_active_conns(),
+            "message": "Update check triggered; verified update will apply silently once no session is active."
+        }));
+    }
     #[cfg(target_os = "windows")]
     {
         run_windows_check(target, params)

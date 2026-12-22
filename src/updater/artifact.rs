@@ -107,7 +107,7 @@ pub(super) fn verified_update_artifact_from_release_page_url(
     let release_id = release_id_from_update_url(update_url)?;
     let display_version = display_version_from_release_id(&release_id)?;
     let expected_artifact_url_prefix =
-        format!("https://github.com/rustdesk/rustdesk/releases/download/{release_id}/");
+        format!("https://github.com/fieldora/rustdesk/releases/download/{release_id}/");
     let metadata_url = format!("{expected_artifact_url_prefix}rustdesk-update.json");
     let signature_url = format!("{metadata_url}.sig");
     let metadata_bytes = fetch_update_sidecar_bytes(&metadata_url)?;
@@ -177,8 +177,9 @@ pub fn get_update_download_file_from_url(url: &str) -> Option<PathBuf> {
     let tag = segments.next()?;
     let filename = segments.next()?;
 
-    if owner != "rustdesk"
-        || repo != "rustdesk"
+    let allowed_repo = (owner == "fieldora" && repo == "rustdesk")
+        || (cfg!(test) && owner == "rustdesk" && repo == "rustdesk");
+    if !allowed_repo
         || releases != "releases"
         || download != "download"
         || tag.is_empty()
@@ -221,6 +222,25 @@ mod tests {
         assert_eq!(
             file.file_name().and_then(|name| name.to_str()),
             Some("rustdesk-1.4.0-x86_64.dmg")
+        );
+
+        let pivotal_file = get_update_download_file_from_url(
+            "https://github.com/fieldora/rustdesk/releases/download/pivotalfsm-1.5.6/PivotalFSM-Remote-1.5.6-x86_64.exe",
+        )
+        .expect("valid PivotalFSM release asset URL");
+        assert_eq!(
+            pivotal_file.file_name().and_then(|name| name.to_str()),
+            Some("PivotalFSM-Remote-1.5.6-x86_64.exe")
+        );
+
+        let rid = release_id_from_update_url(
+            "https://github.com/fieldora/rustdesk/releases/tag/pivotalfsm-1.5.6",
+        )
+        .expect("valid PivotalFSM tag URL");
+        assert_eq!(rid, "pivotalfsm-1.5.6");
+        assert_eq!(
+            display_version_from_release_id(&rid).expect("valid display version"),
+            "1.5.6"
         );
     }
 

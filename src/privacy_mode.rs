@@ -15,6 +15,8 @@ use std::{
 };
 
 #[cfg(windows)]
+pub mod win_curtain;
+#[cfg(windows)]
 pub mod win_exclude_from_capture;
 #[cfg(windows)]
 mod win_input;

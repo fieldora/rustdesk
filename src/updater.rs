@@ -193,6 +193,9 @@ fn check_update(manually: bool) -> ResultType<()> {
     if !manually {
         return Ok(());
     }
+    if crate::common::is_pivotal_quick_support() {
+        return Ok(());
+    }
     #[cfg(target_os = "windows")]
     let update_msi = crate::platform::is_msi_installed()? && !crate::is_custom_client();
     #[cfg(not(target_os = "windows"))]
@@ -519,8 +522,8 @@ pub fn check_update_as_root() -> ResultType<bool> {
         log::info!("[root-update] Auto update is disabled, skipping.");
         return Ok(false);
     }
-    if crate::is_custom_client() {
-        log::info!("[root-update] Custom client detected, skipping stock update.");
+    if crate::common::is_pivotal_quick_support() {
+        log::info!("[root-update] QuickSupport client detected, skipping auto-update.");
         return Ok(false);
     }
     // Clean up only old temp dirs from previous failed updates. The detached

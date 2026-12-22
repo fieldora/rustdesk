@@ -156,6 +156,16 @@ pub fn core_main() -> Option<CoreMainAction> {
         } else if args[0] == "--build-date" {
             println!("{}", crate::BUILD_DATE);
             return None;
+        } else if args[0] == "--pivotal-curtain" {
+            #[cfg(windows)]
+            {
+                let parent_pid = args
+                    .get(1)
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(0);
+                crate::privacy_mode::win_curtain::run_curtain_process(parent_pid);
+            }
+            return None;
         }
     }
     #[cfg(windows)]
