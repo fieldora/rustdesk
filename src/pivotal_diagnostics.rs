@@ -381,6 +381,116 @@ fn is_safe_sql_ident(s: &str, allow_backslash: bool) -> bool {
     })
 }
 
+fn is_safe_upload_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 2048 {
+        return false;
+    }
+    let Ok(parsed) = reqwest::Url::parse(trimmed) else {
+        return false;
+    };
+    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let lower = host.to_ascii_lowercase();
+    if lower == "localhost" || lower == "127.0.0.1" || lower == "::1" || lower.ends_with(".local") {
+        return false;
+    }
+    true
+}
+
+fn upload_staged_backups(backups: &[Value], upload_url: &str) -> Vec<Value> {
+    let mut results = Vec::new();
+    let client = match reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(600))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            results.push(json!({ "ok": false, "error": format!("HTTP client error: {}", e) }));
+            return results;
+        }
+    };
+    for b in backups {
+        let Some(path) = b.get("path").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let file_name = std::path::Path::new(path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("backup.bak");
+        let sha256 = b.get("sha256").and_then(|v| v.as_str()).unwrap_or("");
+        let target_url = if upload_url.contains("{filename}") {
+            upload_url.replace("{filename}", file_name)
+        } else {
+            upload_url.to_string()
+        };
+        if !is_safe_upload_url(&target_url) {
+            results.push(json!({ "path": path, "ok": false, "error": "Invalid upload URL" }));
+            continue;
+        }
+        match std::fs::File::open(path) {
+            Ok(file) => {
+                let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+                match client
+                    .put(&target_url)
+                    .header("Content-Type", "application/octet-stream")
+                    .header("X-Pivotal-SHA256", sha256)
+                    .body(reqwest::blocking::Body::sized(file, size))
+                    .send()
+                {
+                    Ok(resp) if resp.status().is_success() => {
+                        let etag = resp
+                            .headers()
+                            .get("etag")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_string();
+                        results.push(json!({
+                            "path": path,
+                            "fileName": file_name,
+                            "sha256": sha256,
+                            "sizeBytes": size,
+                            "ok": true,
+                            "status": resp.status().as_u16(),
+                            "etag": etag,
+                        }));
+                    }
+                    Ok(resp) => {
+                        results.push(json!({
+                            "path": path,
+                            "fileName": file_name,
+                            "ok": false,
+                            "status": resp.status().as_u16(),
+                            "error": format!("Upload returned HTTP {}", resp.status()),
+                        }));
+                    }
+                    Err(e) => {
+                        results.push(json!({
+                            "path": path,
+                            "fileName": file_name,
+                            "ok": false,
+                            "error": format!("Upload failed: {}", e),
+                        }));
+                    }
+                }
+            }
+            Err(e) => {
+                results.push(json!({
+                    "path": path,
+                    "fileName": file_name,
+                    "ok": false,
+                    "error": format!("Failed to read staged file: {}", e),
+                }));
+            }
+        }
+    }
+    results
+}
+
 fn run_allowlisted_check(target: &str, params: &Value) -> Result<Value, String> {
     if target == "self_update" {
         if crate::common::is_pivotal_quick_support() {
@@ -838,7 +948,21 @@ if ($backups.Count -eq 0 -and $errors.Count -gt 0) {
   errors=$errors
 } | ConvertTo-Json -Depth 5 -Compress
 "#;
-            run_powershell(
+            let upload_url = params
+                .get("uploadUrl")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let auto_cleanup = params
+                .get("autoCleanup")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if let Some(u) = upload_url {
+                if !is_safe_upload_url(u) {
+                    return Err("uploadUrl must be a valid public HTTPS URL without credentials.".to_string());
+                }
+            }
+            let mut staged = run_powershell(
                 script,
                 &[
                     ("PIVOTAL_EXPORT_PATH", export_path),
@@ -846,6 +970,263 @@ if ($backups.Count -eq 0 -and $errors.Count -gt 0) {
                     ("PIVOTAL_DB_NAME", db_name),
                 ],
                 900,
+            )?;
+            if let Some(u) = upload_url {
+                let backups = staged
+                    .get("backups")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let upload_results = upload_staged_backups(&backups, u);
+                let all_ok = !upload_results.is_empty()
+                    && upload_results
+                        .iter()
+                        .all(|r| r.get("ok").and_then(|v| v.as_bool()) == Some(true));
+                staged["uploads"] = json!(upload_results);
+                staged["allUploadsSucceeded"] = json!(all_ok);
+                if auto_cleanup && all_ok && is_safe_cleanup_path(export_path) {
+                    let cleanup_res = run_windows_check(
+                        "positrak_cleanup",
+                        &json!({ "exportPath": export_path }),
+                    );
+                    match cleanup_res {
+                        Ok(c) => {
+                            staged["autoCleanup"] = c;
+                        }
+                        Err(e) => {
+                            staged["autoCleanupError"] = json!(e);
+                        }
+                    }
+                }
+            }
+            Ok(staged)
+        }
+        "device_health" => {
+            let script = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+$os = Get-CimInstance Win32_OperatingSystem
+$cs = Get-CimInstance Win32_ComputerSystem
+$uptimeHrs = if ($os.LastBootUpTime) { [math]::Round(((Get-Date) - $os.LastBootUpTime).TotalHours, 1) } else { $null }
+$drives = @(Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | ForEach-Object {
+  $tot = if ($_.Size) { [math]::Round($_.Size/1GB, 2) } else { 0 }
+  $free = if ($_.FreeSpace) { [math]::Round($_.FreeSpace/1GB, 2) } else { 0 }
+  $pct = if ($_.Size -gt 0) { [math]::Round(($_.FreeSpace / $_.Size) * 100, 1) } else { 0 }
+  [PSCustomObject]@{ drive=$_.DeviceID; label=$_.VolumeName; totalGB=$tot; freeGB=$free; freePct=$pct }
+})
+$pendingReboot = $false
+if (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') { $pendingReboot = $true }
+if (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired') { $pendingReboot = $true }
+$pfr = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -Name 'PendingFileRenameOperations' -ErrorAction SilentlyContinue).PendingFileRenameOperations
+if ($pfr) { $pendingReboot = $true }
+
+$sqlServices = @(Get-Service -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'MSSQL*' } | ForEach-Object {
+  [PSCustomObject]@{ name=$_.Name; status=$_.Status.ToString(); startType=$_.StartType.ToString() }
+})
+$sqlVersions = @()
+$instReg = Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Microsoft SQL Server\Instance Names\SQL' -ErrorAction SilentlyContinue
+if ($instReg) {
+  $instReg.PSObject.Properties | Where-Object { $_.Name -notlike 'PS*' } | ForEach-Object {
+    $verKey = "HKLM:\SOFTWARE\Microsoft\Microsoft SQL Server\$($_.Value)\MSSQLServer\CurrentVersion"
+    $setupKey = "HKLM:\SOFTWARE\Microsoft\Microsoft SQL Server\$($_.Value)\Setup"
+    $ver = (Get-ItemProperty -Path $verKey -Name 'CurrentVersion' -ErrorAction SilentlyContinue).CurrentVersion
+    $ed = (Get-ItemProperty -Path $setupKey -Name 'Edition' -ErrorAction SilentlyContinue).Edition
+    $sqlVersions += [PSCustomObject]@{ instance=$_.Name; version=$ver; edition=$ed }
+  }
+}
+
+[PSCustomObject]@{
+  hostname=$env:COMPUTERNAME
+  target='device_health'
+  osCaption=$os.Caption
+  osVersion=$os.Version
+  osBuild=$os.BuildNumber
+  totalRamGB=if ($cs.TotalPhysicalMemory) { [math]::Round($cs.TotalPhysicalMemory/1GB, 2) } else { $null }
+  freeRamGB=if ($os.FreePhysicalMemory) { [math]::Round($os.FreePhysicalMemory/1MB, 2) } else { $null }
+  uptimeHours=$uptimeHrs
+  pendingReboot=$pendingReboot
+  drives=$drives
+  sqlServices=$sqlServices
+  sqlVersions=$sqlVersions
+} | ConvertTo-Json -Depth 5 -Compress
+"#;
+            run_powershell(script, &[], 60)
+        }
+        "positrak_schema" => {
+            let sql_inst = params
+                .get("sqlInstance")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let db_name = params
+                .get("databaseName")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if !sql_inst.is_empty() && !is_safe_sql_ident(sql_inst, true) {
+                return Err("sqlInstance contains invalid characters".to_string());
+            }
+            if !db_name.is_empty() && !is_safe_sql_ident(db_name, false) {
+                return Err("databaseName contains invalid characters".to_string());
+            }
+            let script = r#"
+$ErrorActionPreference = 'Stop'
+$reqInst = $env:PIVOTAL_SQL_INSTANCE
+$reqDb = $env:PIVOTAL_DB_NAME
+$instances = @()
+if ($reqInst) {
+  $instances += $reqInst
+} else {
+  $svcs = @(Get-Service -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'MSSQL*' -and $_.Status -eq 'Running' })
+  foreach ($s in $svcs) {
+    if ($s.Name -eq 'MSSQLSERVER') { $instances += 'localhost' }
+    elseif ($s.Name -match '^MSSQL\$(.+)$') { $instances += "localhost\$($Matches[1])" }
+  }
+  if ($instances.Count -eq 0) { $instances += 'localhost' }
+}
+
+$results = @()
+$errors = @()
+foreach ($inst in ($instances | Select-Object -Unique)) {
+  $conn = $null
+  try {
+    $cs = "Server=$inst;Database=master;Integrated Security=True;Connection Timeout=8;TrustServerCertificate=True;"
+    $conn = New-Object System.Data.SqlClient.SqlConnection($cs)
+    $conn.Open()
+
+    $dbs = @()
+    if ($reqDb) {
+      $dbs += $reqDb
+    } else {
+      $q = $conn.CreateCommand()
+      $q.CommandTimeout = 15
+      $q.CommandText = "SELECT name FROM sys.databases WHERE database_id > 4 AND state_desc = 'ONLINE' ORDER BY name"
+      $r = $q.ExecuteReader()
+      while ($r.Read()) { $dbs += $r.GetString(0) }
+      $r.Close()
+    }
+
+    foreach ($db in $dbs) {
+      $safeDb = $db.Replace(']', ']]')
+      $dbConn = $null
+      try {
+        $dcs = "Server=$inst;Database=$db;Integrated Security=True;Connection Timeout=8;TrustServerCertificate=True;"
+        $dbConn = New-Object System.Data.SqlClient.SqlConnection($dcs)
+        $dbConn.Open()
+
+        # Table row counts (metadata only, zero PII)
+        $tblCmd = $dbConn.CreateCommand()
+        $tblCmd.CommandTimeout = 20
+        $tblCmd.CommandText = @"
+SELECT TOP 200
+  s.name AS schema_name,
+  t.name AS table_name,
+  SUM(CASE WHEN p.index_id IN (0,1) THEN p.rows ELSE 0 END) AS row_count
+FROM sys.tables t
+JOIN sys.schemas s ON s.schema_id = t.schema_id
+LEFT JOIN sys.partitions p ON p.object_id = t.object_id
+GROUP BY s.name, t.name
+ORDER BY row_count DESC, s.name, t.name
+"@
+        $tblMap = [ordered]@{}
+        $tr = $tblCmd.ExecuteReader()
+        while ($tr.Read()) {
+          $key = "$($tr.GetString(0)).$($tr.GetString(1))"
+          $tblMap[$key] = [PSCustomObject]@{
+            schema=$tr.GetString(0)
+            table=$tr.GetString(1)
+            rowCount=[int64]$tr.GetValue(2)
+            columns=@()
+            dateRanges=@()
+          }
+        }
+        $tr.Close()
+
+        # Columns & types (metadata only)
+        $colCmd = $dbConn.CreateCommand()
+        $colCmd.CommandTimeout = 20
+        $colCmd.CommandText = @"
+SELECT
+  s.name AS schema_name,
+  t.name AS table_name,
+  c.name AS column_name,
+  ty.name AS data_type,
+  c.is_nullable
+FROM sys.columns c
+JOIN sys.tables t ON t.object_id = c.object_id
+JOIN sys.schemas s ON s.schema_id = t.schema_id
+JOIN sys.types ty ON ty.user_type_id = c.user_type_id
+ORDER BY s.name, t.name, c.column_id
+"@
+        $dateCols = @()
+        $cr = $colCmd.ExecuteReader()
+        while ($cr.Read()) {
+          $sch = $cr.GetString(0)
+          $tbl = $cr.GetString(1)
+          $col = $cr.GetString(2)
+          $typ = $cr.GetString(3)
+          $nullable = [bool]$cr.GetValue(4)
+          $key = "$sch.$tbl"
+          if ($tblMap.Contains($key)) {
+            $tblMap[$key].columns += [PSCustomObject]@{ name=$col; type=$typ; nullable=$nullable }
+            if ($typ -in @('date','datetime','datetime2','smalldatetime') -and $tblMap[$key].rowCount -gt 0 -and $dateCols.Count -lt 30) {
+              $dateCols += [PSCustomObject]@{ key=$key; schema=$sch; table=$tbl; col=$col }
+            }
+          }
+        }
+        $cr.Close()
+
+        # Aggregate MIN/MAX on date columns only (no individual rows or PII)
+        foreach ($dc in $dateCols) {
+          try {
+            $ss = $dc.schema.Replace(']', ']]')
+            $st = $dc.table.Replace(']', ']]')
+            $sc = $dc.col.Replace(']', ']]')
+            $dCmd = $dbConn.CreateCommand()
+            $dCmd.CommandTimeout = 10
+            $dCmd.CommandText = "SELECT CONVERT(varchar(19), MIN([$sc]), 120), CONVERT(varchar(19), MAX([$sc]), 120) FROM [$ss].[$st] WITH (NOLOCK)"
+            $dr = $dCmd.ExecuteReader()
+            if ($dr.Read()) {
+              $minV = if ($dr.IsDBNull(0)) { $null } else { $dr.GetString(0) }
+              $maxV = if ($dr.IsDBNull(1)) { $null } else { $dr.GetString(1) }
+              if ($minV -or $maxV) {
+                $tblMap[$dc.key].dateRanges += [PSCustomObject]@{ column=$dc.col; min=$minV; max=$maxV }
+              }
+            }
+            $dr.Close()
+          } catch {}
+        }
+
+        $results += [PSCustomObject]@{
+          instance=$inst
+          database=$db
+          tableCount=$tblMap.Count
+          tables=@($tblMap.Values)
+        }
+      } catch {
+        $errors += "Schema ($inst / $db): $($_.Exception.Message)"
+      } finally {
+        if ($dbConn) { try { $dbConn.Dispose() } catch {} }
+      }
+    }
+  } catch {
+    $errors += "SQL ($inst): $($_.Exception.Message)"
+  } finally {
+    if ($conn) { try { $conn.Dispose() } catch {} }
+  }
+}
+
+[PSCustomObject]@{
+  hostname=$env:COMPUTERNAME
+  target='positrak_schema'
+  databases=$results
+  errors=$errors
+} | ConvertTo-Json -Depth 6 -Compress
+"#;
+            run_powershell(
+                script,
+                &[
+                    ("PIVOTAL_SQL_INSTANCE", sql_inst),
+                    ("PIVOTAL_DB_NAME", db_name),
+                ],
+                120,
             )
         }
         "positrak_verify" => {
@@ -974,8 +1355,10 @@ fn run_unix_check(target: &str, _params: &Value) -> Result<Value, String> {
         "positrak"
         | "positrak_verify"
         | "positrak_db_summary"
+        | "positrak_schema"
         | "positrak_stage_backup"
-        | "positrak_cleanup" => {
+        | "positrak_cleanup"
+        | "device_health" => {
             return Err(format!("Target '{}' is only supported on Windows hosts.", target));
         }
         _ => {}

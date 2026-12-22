@@ -74,25 +74,32 @@ fn make_tray() -> hbb_common::ResultType<()> {
     } else {
         None
     };
-    let open_i = MenuItem::new(translate("Open".to_owned()), true, None);
-    if let Some(quit_i) = &quit_i {
-        tray_menu.append_items(&[&open_i, quit_i]).ok();
+    let open_i = MenuItem::new("Open PivotalFSM Support".to_owned(), true, None);
+    let update_i = if !crate::common::is_pivotal_quick_support() {
+        Some(MenuItem::new("Check for Updates".to_owned(), true, None))
     } else {
-        tray_menu.append_items(&[&open_i]).ok();
+        None
+    };
+    match (&update_i, &quit_i) {
+        (Some(u), Some(q)) => {
+            tray_menu.append_items(&[&open_i, u, q]).ok();
+        }
+        (Some(u), None) => {
+            tray_menu.append_items(&[&open_i, u]).ok();
+        }
+        (None, Some(q)) => {
+            tray_menu.append_items(&[&open_i, q]).ok();
+        }
+        (None, None) => {
+            tray_menu.append_items(&[&open_i]).ok();
+        }
     }
     let tooltip = |count: usize| {
         if count == 0 {
-            format!(
-                "{} {}",
-                crate::get_app_name(),
-                translate("Service is running".to_owned()),
-            )
+            "PivotalFSM Remote — Ready for support".to_owned()
         } else {
             format!(
-                "{} - {}\n{}",
-                crate::get_app_name(),
-                translate("Ready".to_owned()),
-                translate("{".to_string() + &format!("{count}") + "} sessions"),
+                "PivotalFSM Remote — Support session active ({count})"
             )
         }
     };
@@ -218,9 +225,13 @@ fn make_tray() -> hbb_common::ResultType<()> {
                         .map(|t| t.set_visible(true));
                 } else if event.id == open_i.id() {
                     open_func();
+                } else if update_i.as_ref().is_some_and(|u| event.id == u.id()) {
+                    let _ = crate::updater::manually_check_update();
                 }
             } else if event.id == open_i.id() {
                 open_func();
+            } else if update_i.as_ref().is_some_and(|u| event.id == u.id()) {
+                let _ = crate::updater::manually_check_update();
             }
         }
 

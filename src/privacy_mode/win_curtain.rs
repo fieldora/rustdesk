@@ -62,9 +62,10 @@ const CURTAIN_WINDOW_TITLE: &str = "PivotalFSM Support in Progress";
 const CURTAIN_WAIT_MS: u128 = 2_500;
 const CURTAIN_POLL_MS: u64 = 50;
 const WATCHDOG_TIMER_ID: usize = 1;
-const WATCHDOG_INTERVAL_MS: UINT = 1_500;
+const WATCHDOG_INTERVAL_MS: UINT = 1_000;
 
 static mut WATCHDOG_PARENT_PID: u32 = 0;
+static mut CURTAIN_STARTED_ELAPSED_SECS: u32 = 0;
 
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -378,8 +379,8 @@ unsafe fn paint_curtain(hwnd: HWND) {
     DeleteObject(bg_brush as _);
 
     // Centered card (#1E293B) with subtle slate border (#334155)
-    let card_w = (w * 56 / 100).clamp(480, 680).min(w - 32);
-    let card_h = 310.min(h - 32);
+    let card_w = (w * 56 / 100).clamp(500, 700).min(w - 32);
+    let card_h = 370.min(h - 32);
     let card_left = (w - card_w) / 2;
     let card_top = (h - card_h) / 2;
     let card_right = card_left + card_w;
@@ -395,17 +396,42 @@ unsafe fn paint_curtain(hwnd: HWND) {
     DeleteObject(card_brush as _);
     DeleteObject(card_pen as _);
 
-    // Subtle PivotalFSM blue accent pill (#3B82F6) at top of card
-    let accent_w = 72;
-    let accent_rect = RECT {
-        left: (w - accent_w) / 2,
-        top: card_top + 30,
-        right: (w + accent_w) / 2,
-        bottom: card_top + 36,
-    };
-    let accent_brush = CreateSolidBrush(RGB(59, 130, 246));
-    FillRect(hdc, &accent_rect, accent_brush);
-    DeleteObject(accent_brush as _);
+    // Embedded PivotalFSM monogram badge (rounded blue emblem + crisp white "P")
+    let badge_size = 56;
+    let badge_left = (w - badge_size) / 2;
+    let badge_top = card_top + 28;
+    let badge_brush = CreateSolidBrush(RGB(37, 99, 235));
+    let badge_pen = CreatePen(PS_SOLID as i32, 1, RGB(96, 165, 250));
+    let ob2 = SelectObject(hdc, badge_brush as _);
+    let op2 = SelectObject(hdc, badge_pen as _);
+    RoundRect(
+        hdc,
+        badge_left,
+        badge_top,
+        badge_left + badge_size,
+        badge_top + badge_size,
+        14,
+        14,
+    );
+    SelectObject(hdc, ob2);
+    SelectObject(hdc, op2);
+    DeleteObject(badge_brush as _);
+    DeleteObject(badge_pen as _);
+
+    let monogram_font = make_font(-34, FW_BOLD);
+    draw_centered_text(
+        hdc,
+        "P",
+        RECT {
+            left: badge_left,
+            top: badge_top + 8,
+            right: badge_left + badge_size,
+            bottom: badge_top + badge_size,
+        },
+        monogram_font,
+        RGB(255, 255, 255),
+    );
+    DeleteObject(monogram_font as _);
 
     let pad = 36;
     let text_left = card_left + pad;
@@ -413,17 +439,18 @@ unsafe fn paint_curtain(hwnd: HWND) {
 
     let title_font = make_font(-30, FW_BOLD);
     let subtitle_font = make_font(-18, FW_SEMIBOLD);
-    let body_font = make_font(-16, FW_NORMAL);
-    let hint_font = make_font(-14, FW_NORMAL);
+    let body_font = make_font(-15, FW_NORMAL);
+    let status_font = make_font(-13, FW_SEMIBOLD);
+    let hint_font = make_font(-13, FW_NORMAL);
 
     draw_centered_text(
         hdc,
         "PivotalFSM Support in Progress",
         RECT {
             left: text_left,
-            top: card_top + 58,
+            top: card_top + 100,
             right: text_right,
-            bottom: card_top + 104,
+            bottom: card_top + 144,
         },
         title_font,
         RGB(248, 250, 252),
@@ -434,9 +461,9 @@ unsafe fn paint_curtain(hwnd: HWND) {
         "Your support specialist is currently working on this computer.",
         RECT {
             left: text_left,
-            top: card_top + 114,
+            top: card_top + 150,
             right: text_right,
-            bottom: card_top + 162,
+            bottom: card_top + 196,
         },
         subtitle_font,
         RGB(203, 213, 225),
@@ -444,15 +471,32 @@ unsafe fn paint_curtain(hwnd: HWND) {
 
     draw_centered_text(
         hdc,
-        "Please leave your computer powered on. This screen will automatically clear as soon as maintenance is complete.",
+        "Please leave your computer powered on. This screen will clear automatically as soon as maintenance is complete.",
         RECT {
             left: text_left,
-            top: card_top + 168,
+            top: card_top + 204,
             right: text_right,
-            bottom: card_top + 230,
+            bottom: card_top + 258,
         },
         body_font,
         RGB(148, 163, 184),
+    );
+
+    let elapsed_secs = CURTAIN_STARTED_ELAPSED_SECS;
+    let mins = elapsed_secs / 60;
+    let secs = elapsed_secs % 60;
+    let status_text = format!("Active session  •  Elapsed {:02}:{:02}", mins, secs);
+    draw_centered_text(
+        hdc,
+        &status_text,
+        RECT {
+            left: text_left,
+            top: card_top + 266,
+            right: text_right,
+            bottom: card_top + 296,
+        },
+        status_font,
+        RGB(52, 211, 153),
     );
 
     draw_centered_text(
@@ -460,9 +504,9 @@ unsafe fn paint_curtain(hwnd: HWND) {
         "Press Ctrl+P or Ctrl+Alt+Del anytime to regain control.",
         RECT {
             left: text_left,
-            top: card_bottom - 52,
+            top: card_bottom - 46,
             right: text_right,
-            bottom: card_bottom - 18,
+            bottom: card_bottom - 14,
         },
         hint_font,
         RGB(96, 165, 250),
@@ -471,6 +515,7 @@ unsafe fn paint_curtain(hwnd: HWND) {
     DeleteObject(title_font as _);
     DeleteObject(subtitle_font as _);
     DeleteObject(body_font as _);
+    DeleteObject(status_font as _);
     DeleteObject(hint_font as _);
 
     EndPaint(hwnd, &ps);
@@ -492,6 +537,9 @@ unsafe extern "system" fn curtain_wnd_proc(
             if !is_parent_alive(WATCHDOG_PARENT_PID) {
                 close_all_curtain_windows();
                 PostQuitMessage(0);
+            } else {
+                CURTAIN_STARTED_ELAPSED_SECS = CURTAIN_STARTED_ELAPSED_SECS.saturating_add(1);
+                let _ = winapi::um::winuser::InvalidateRect(hwnd, null(), FALSE);
             }
             0
         }

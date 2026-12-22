@@ -90,7 +90,7 @@ BEGIN
         BLOCK "040904e4"
         BEGIN
             VALUE "CompanyName", "PivotalFSM" "\0"
-            VALUE "FileDescription", "PivotalFSM Remote Desktop" "\0"
+            VALUE "FileDescription", "PivotalFSM Remote Support" "\0"
             VALUE "FileVersion", VERSION_AS_STRING "\0"
             VALUE "InternalName", "rustdesk" "\0"
             VALUE "LegalCopyright", "Copyright © 2026 PivotalFSM. Based on RustDesk (AGPL-3.0)." "\0"
