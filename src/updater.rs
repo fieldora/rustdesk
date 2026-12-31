@@ -196,8 +196,13 @@ fn check_update(manually: bool) -> ResultType<()> {
     if crate::common::is_pivotal_quick_support() {
         return Ok(());
     }
+    // Upstream skips the MSI path for custom clients because white-label builds
+    // often ship a different installer layout. We ship our own MSI
+    // (res/msi -> PivotalFSM-Remote-*.msi), so an MSI-installed PivotalFSM client
+    // must keep upgrading in place rather than falling back to the exe path, which
+    // would leave a second copy of the product and a stale ARP entry behind.
     #[cfg(target_os = "windows")]
-    let update_msi = crate::platform::is_msi_installed()? && !crate::is_custom_client();
+    let update_msi = crate::platform::is_msi_installed()?;
     #[cfg(not(target_os = "windows"))]
     let update_msi = false;
     if !(manually || config::Config::get_bool_option(keys::OPTION_ALLOW_AUTO_UPDATE)) {

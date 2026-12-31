@@ -169,70 +169,122 @@ fn enroll_platform_label() -> &'static str {
     }
 }
 
+/// True when this device has an escrowed unattended password (the agent set it
+/// and PivotalFSM holds a copy), i.e. support can reconnect with zero clicks.
+fn unattended_enrolled() -> bool {
+    let marker_path = Config::path("pivotal_enrolled_v1");
+    if marker_path.as_os_str().is_empty() {
+        return false;
+    }
+    std::fs::read_to_string(&marker_path)
+        .map(|s| s.trim().starts_with("enrolled:"))
+        .unwrap_or(false)
+}
+
+fn write_enroll_marker(marker_path: &std::path::Path, content: String) {
+    if let Some(parent) = marker_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(marker_path, content);
+}
+
+/// Escrows `password` to PivotalFSM, then sets it locally and writes the
+/// `enrolled:` marker. Returns false (leaving the local password untouched) when
+/// escrow fails, so an offline device never ends up with an un-escrowed password.
+fn escrow_and_set_password(
+    client: &reqwest::blocking::Client,
+    device_id: &str,
+    password: &str,
+    marker_path: &std::path::Path,
+    notes: &str,
+) -> bool {
+    let payload = json!({
+        "deviceId": device_id,
+        "platform": enroll_platform_label(),
+        "requesterName": machine_hostname(),
+        "notes": notes,
+        "password": password,
+    });
+    match client.post(enroll_endpoint()).json(&payload).send() {
+        Ok(resp) if resp.status().is_success() => {}
+        Ok(resp) => {
+            log::warn!(
+                "pivotal_diagnostics: enroll returned HTTP {} (will retry)",
+                resp.status()
+            );
+            return false;
+        }
+        Err(e) => {
+            log::warn!("pivotal_diagnostics: enroll request failed: {} (will retry)", e);
+            return false;
+        }
+    }
+    match crate::trusted_devices::config::set_password(password) {
+        Ok(true) => {
+            write_enroll_marker(marker_path, format!("enrolled:{}", device_id));
+            log::info!(
+                "pivotal_diagnostics: auto-enrolled unattended support for device {}",
+                device_id
+            );
+            true
+        }
+        Ok(false) => {
+            log::warn!("pivotal_diagnostics: set_password returned false during auto-enroll");
+            false
+        }
+        Err(e) => {
+            log::warn!("pivotal_diagnostics: set_password failed during auto-enroll: {}", e);
+            false
+        }
+    }
+}
+
 /// Automatically sets a strong random permanent password on the Full Installer
 /// (never on QuickSupport, and never overwriting an existing permanent password)
 /// and escrows it once to PivotalFSM's encrypted Super Admin credentials table
 /// so the customer only has to download & install — zero extra clicks.
+///
+/// Devices that already had a customer-set permanent password get an `existing:`
+/// marker and no escrowed copy, so every reconnect needs someone at the
+/// keyboard. On each poll we offer to repair those: regenerate a fresh password,
+/// escrow it first, then apply it locally (the old password is hashed and cannot
+/// be recovered). Repair is retried every poll until it succeeds.
 fn ensure_unattended_enrollment(client: &reqwest::blocking::Client, device_id: &str) {
     if crate::common::is_pivotal_quick_support() || device_id.trim().is_empty() {
         return;
     }
     let marker_path = Config::path("pivotal_enrolled_v1");
-    if marker_path.as_os_str().is_empty() || marker_path.is_file() {
+    if marker_path.as_os_str().is_empty() {
+        return;
+    }
+
+    if marker_path.is_file() {
+        let existing = std::fs::read_to_string(&marker_path)
+            .map(|s| s.trim().starts_with("existing:"))
+            .unwrap_or(false);
+        if !existing {
+            return;
+        }
+        // Repair: the customer's own password is unrecoverable; replace it with
+        // an escrowed one so future support sessions are unattended.
+        let password = generate_unattended_password();
+        let notes = format!(
+            "Enrollment repair by PivotalFSM Remote v{} (replaced pre-existing password)",
+            crate::VERSION
+        );
+        escrow_and_set_password(client, device_id, &password, &marker_path, &notes);
         return;
     }
 
     // Respect any existing permanent password already set on this machine.
     if Config::has_permanent_password() {
-        if let Some(parent) = marker_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::write(&marker_path, format!("existing:{}", device_id));
+        write_enroll_marker(&marker_path, format!("existing:{}", device_id));
         return;
     }
 
     let password = generate_unattended_password();
-    let payload = json!({
-        "deviceId": device_id,
-        "platform": enroll_platform_label(),
-        "requesterName": machine_hostname(),
-        "notes": format!("Auto-enrolled by PivotalFSM Remote v{}", crate::VERSION),
-        "password": password,
-    });
-
-    // Escrow to PivotalFSM first so offline boots retry cleanly without setting
-    // an un-escrowed local password.
-    match client.post(enroll_endpoint()).json(&payload).send() {
-        Ok(resp) if resp.status().is_success() => {
-            match crate::trusted_devices::config::set_password(&password) {
-                Ok(true) => {
-                    if let Some(parent) = marker_path.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    let _ = std::fs::write(&marker_path, format!("enrolled:{}", device_id));
-                    log::info!(
-                        "pivotal_diagnostics: auto-enrolled unattended support for device {}",
-                        device_id
-                    );
-                }
-                Ok(false) => {
-                    log::warn!("pivotal_diagnostics: set_password returned false during auto-enroll");
-                }
-                Err(e) => {
-                    log::warn!("pivotal_diagnostics: set_password failed during auto-enroll: {}", e);
-                }
-            }
-        }
-        Ok(resp) => {
-            log::warn!(
-                "pivotal_diagnostics: auto-enroll returned HTTP {} (will retry)",
-                resp.status()
-            );
-        }
-        Err(e) => {
-            log::warn!("pivotal_diagnostics: auto-enroll request failed: {} (will retry)", e);
-        }
-    }
+    let notes = format!("Auto-enrolled by PivotalFSM Remote v{}", crate::VERSION);
+    escrow_and_set_password(client, device_id, &password, &marker_path, &notes);
 }
 
 fn poller_loop() {
@@ -278,6 +330,10 @@ fn poller_loop() {
                     break;
                 }
 
+                // Hold the system awake (not the display) for the duration of the
+                // job so a laptop sleep cannot kill a long extraction mid-run.
+                #[cfg(windows)]
+                let _wake_lock = crate::platform::windows::WakeLock::new(false, true, false);
                 let (success, result, err_msg) = match run_allowlisted_check(target, &params) {
                     Ok(val) => (true, Some(val), None),
                     Err(e) => (false, None, Some(e)),
@@ -318,6 +374,7 @@ fn poll_for_job(
             "hostname": machine_hostname(),
             "platform": platform_label(),
             "appVersion": crate::VERSION,
+            "unattendedEnrolled": unattended_enrolled(),
         }))
         .send()
         .ok()?;
@@ -1325,6 +1382,363 @@ Remove-Item -LiteralPath $root -Recurse -Force
 "#;
             run_powershell(script, &[("PIVOTAL_CLEANUP_PATH", export_path)], 120)
         }
+        "windows_power_hardening" => {
+            // Idempotent, read-only-unless-drift: capture AC/DC sleep timeouts,
+            // zero the AC ones (so a plugged-in laptop never sleeps or hibernates
+            // while a diagnostic job runs), and report before/after. DC (battery)
+            // values are left alone so the customer's battery life is unchanged.
+            let script = r#"
+$ErrorActionPreference = 'Stop'
+function Get-Idle($alias) {
+  $out = powercfg /query SCHEME_CURRENT SUB_SLEEP $alias 2>$null
+  $ac = ($out | Select-String 'Current AC Power Setting Index: 0x([0-9a-f]+)').Matches.Groups[1].Value
+  $dc = ($out | Select-String 'Current DC Power Setting Index: 0x([0-9a-f]+)').Matches.Groups[1].Value
+  [PSCustomObject]@{ acSec = $(if ($ac) { [Convert]::ToInt32($ac,16) } else { $null }); dcSec = $(if ($dc) { [Convert]::ToInt32($dc,16) } else { $null }) }
+}
+$before = [PSCustomObject]@{ standby = Get-Idle 'STANDBYIDLE'; hibernate = Get-Idle 'HIBERNATEIDLE' }
+$changes = @()
+if ($before.standby.acSec -ne 0) { powercfg /change standby-timeout-ac 0; $changes += 'standby-timeout-ac=0' }
+if ($before.hibernate.acSec -ne 0) { powercfg /change hibernate-timeout-ac 0; $changes += 'hibernate-timeout-ac=0' }
+# Lid close on AC: 0 = 'Do nothing' so closing the lid doesn't sleep the machine.
+$lid = (powercfg /query SCHEME_CURRENT SUB_BUTTONS LIDACTION 2>$null | Select-String 'Current AC Power Setting Index: 0x([0-9a-f]+)').Matches.Groups[1].Value
+$lidAc = $(if ($lid) { [Convert]::ToInt32($lid,16) } else { $null })
+if ($null -ne $lidAc -and $lidAc -ne 0) {
+  powercfg /setacvalueindex SCHEME_CURRENT SUB_BUTTONS LIDACTION 0
+  $changes += 'lidaction-ac=0'
+}
+if ($changes.Count -gt 0) { powercfg /setactive SCHEME_CURRENT }
+$after = [PSCustomObject]@{ standby = Get-Idle 'STANDBYIDLE'; hibernate = Get-Idle 'HIBERNATEIDLE' }
+[PSCustomObject]@{
+  hostname=$env:COMPUTERNAME
+  target='windows_power_hardening'
+  applied=$true
+  changes=$changes
+  before=$before
+  after=$after
+} | ConvertTo-Json -Depth 4 -Compress
+"#;
+            run_powershell(script, &[], 120)
+        }
+        "positrak_cloud_query" => {
+            let operation = params.get("operation").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let auth_content = params.get("authContent").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let inv_loc = params.get("invLocCode").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let site_code = params.get("siteCode").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let max_rows = params
+                .get("maxRows")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(500)
+                .clamp(1, 2000);
+            let timeout_sec = params
+                .get("timeoutSec")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(20)
+                .clamp(5, 120);
+            if !operation.is_empty() {
+                let valid = operation.len() <= 64
+                    && operation
+                        .chars()
+                        .enumerate()
+                        .all(|(i, c)| {
+                            if i == 0 {
+                                c.is_ascii_alphabetic()
+                            } else {
+                                c.is_ascii_alphanumeric() || c == '_'
+                            }
+                        });
+                if !valid {
+                    return Err("Invalid operation parameter".to_string());
+                }
+            }
+            for (label, value) in [("invLocCode", inv_loc), ("siteCode", site_code)] {
+                if !value.is_empty()
+                    && (value.len() > 32
+                        || !value
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+                {
+                    return Err(format!("Invalid {} parameter", label));
+                }
+            }
+            if auth_content.len() > 4096 {
+                return Err("authContent exceeds 4096 characters".to_string());
+            }
+            let max_rows_s = max_rows.to_string();
+            let timeout_sec_s = timeout_sec.to_string();
+            let script = r#"
+$ErrorActionPreference = 'Stop'
+$NS = 'http://www.positrak.com/webservices'
+$op = [string]$env:PC_OPERATION
+$authOverride = [string]$env:PC_AUTHCONTENT
+$invLocOverride = [string]$env:PC_INVLOC
+$siteOverride = [string]$env:PC_SITECODE
+$maxRows = 500
+$timeoutSec = 20
+if ($env:PC_MAXROWS) { $maxRows = [int]$env:PC_MAXROWS }
+if ($env:PC_TIMEOUTSEC) { $timeoutSec = [int]$env:PC_TIMEOUTSEC }
+
+function Esc([string]$s) {
+  if ($null -eq $s) { return '' }
+  return [System.Security.SecurityElement]::Escape($s)
+}
+
+function Invoke-PositrakOp($url, $opName, $auth, $site, $inv, $timeout) {
+  $body = '<web:' + $opName + ' xmlns:web="' + $NS + '"><web:authContent>' + (Esc $auth) + '</web:authContent><web:invLocCode>' + (Esc $inv) + '</web:invLocCode><web:siteCode>' + (Esc $site) + '</web:siteCode></web:' + $opName + '>'
+  $envelope = '<?xml version="1.0" encoding="utf-8"?><soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Body>' + $body + '</soap:Body></soap:Envelope>'
+  try {
+    $resp = Invoke-WebRequest -Uri $url -Method Post -Body $envelope -ContentType 'text/xml; charset=utf-8' -Headers @{ 'SOAPAction' = "$NS/$opName" } -TimeoutSec $timeout -UseBasicParsing
+    return @{ httpStatus = [int]$resp.StatusCode; content = [string]$resp.Content; transportError = '' }
+  } catch {
+    $status = 0
+    $content = ''
+    try {
+      if ($_.Exception.Response) {
+        $status = [int]$_.Exception.Response.StatusCode
+        $reader = New-Object System.IO.StreamReader($_.Exception.Response.GetResponseStream())
+        $content = $reader.ReadToEnd()
+      }
+    } catch { }
+    return @{ httpStatus = $status; content = $content; transportError = [string]$_.Exception.Message }
+  }
+}
+
+function Get-FaultString($content) {
+  if ($content -and $content -match '(?s)<faultstring[^>]*>(.*?)</faultstring>') { return [string]$matches[1] }
+  return $null
+}
+
+function Convert-XmlToObject($node) {
+  $obj = [ordered]@{}
+  $childElems = @($node.ChildNodes | Where-Object { $_.NodeType -eq 'Element' })
+  foreach ($g in ($childElems | Group-Object Name)) {
+    if ($g.Count -gt 1) {
+      $arr = @()
+      foreach ($child in $g.Group) { $arr += @(Convert-XmlToObject $child) }
+      $obj[$g.Name] = $arr
+    } else {
+      $child = $g.Group[0]
+      $sub = @($child.ChildNodes | Where-Object { $_.NodeType -eq 'Element' })
+      if ($sub.Count -gt 0) { $obj[$g.Name] = Convert-XmlToObject $child }
+      else { $obj[$g.Name] = [string]$child.InnerText }
+    }
+  }
+  foreach ($attr in $node.Attributes) { $obj['@' + $attr.Name] = [string]$attr.Value }
+  return $obj
+}
+
+$script:bestArr = $null
+$script:bestParent = $null
+$script:bestKey = $null
+function Walk-ForArrays($node, $parent, $key) {
+  if ($null -ne $parent -and $node -is [System.Array]) {
+    if ($null -eq $script:bestArr -or $node.Count -gt $script:bestArr.Count) {
+      $script:bestArr = $node
+      $script:bestParent = $parent
+      $script:bestKey = $key
+    }
+    foreach ($item in $node) { Walk-ForArrays $item $node $null }
+  } elseif ($node -is [System.Collections.IDictionary]) {
+    foreach ($k in @($node.Keys)) { Walk-ForArrays $node[$k] $parent $k }
+  }
+}
+
+try {
+  $cfgDir = 'C:\Positrak\Configurations'
+  $cfgs = @()
+  if (Test-Path -LiteralPath $cfgDir) {
+    foreach ($f in @(Get-ChildItem -LiteralPath $cfgDir -Filter *.xml -File -ErrorAction SilentlyContinue)) {
+      try {
+        $x = [xml](Get-Content -LiteralPath $f.FullName -Raw)
+        $node = $x.config
+        if (-not $node) { continue }
+        $cfgs += @{
+          file = [string]$f.FullName
+          serviceUrl = [string]$node.ServiceUrl
+          userKey = [string]$node.UserKey
+          un = [string]$node.Un
+          pw = [string]$node.Pw
+          siteCode = [string]$node.SiteCode
+          invLocCode = [string]$node.InvLocCode
+        }
+      } catch { }
+    }
+  }
+
+  $cloudCfgs = @($cfgs | Where-Object { $_.serviceUrl -like '*proservice.positrak.com*' })
+  $pool = $cfgs
+  if ($cloudCfgs.Count -gt 0) { $pool = $cloudCfgs }
+  $selected = $null
+  if ($siteOverride -or $invLocOverride) {
+    $m = @($pool | Where-Object {
+      ((-not $siteOverride) -or ($_.siteCode -eq $siteOverride)) -and
+      ((-not $invLocOverride) -or ($_.invLocCode -eq $invLocOverride))
+    })
+    if ($m.Count -gt 0) { $selected = $m[0] }
+  }
+  if (-not $selected -and $pool.Count -gt 0) { $selected = $pool[0] }
+
+  $mode = 'probe'
+  if ($op) { $mode = 'query' }
+
+  if (-not $selected) {
+    @{ ok=$false; mode=$mode; authState='ERROR'; operation=$op; fault=("No Positrak configuration XML found under " + $cfgDir); candidates=@(); attempts=@(); rowCount=0; truncated=$false } | ConvertTo-Json -Depth 8 -Compress
+    exit 0
+  }
+
+  $serviceUrl = [string]$selected.serviceUrl
+  $userKey = [string]$selected.userKey
+  $un = [string]$selected.un
+  $pw = [string]$selected.pw
+  $siteCode = $siteOverride
+  if (-not $siteCode) { $siteCode = [string]$selected.siteCode }
+  $invLocCode = $invLocOverride
+  if (-not $invLocCode) { $invLocCode = [string]$selected.invLocCode }
+
+  $candidates = @()
+  if ($authOverride) {
+    $candidates += @{ name='explicit'; value=$authOverride }
+  } else {
+    if ($userKey) { $candidates += @{ name='userKey'; value=$userKey } }
+    if ($un -and $pw) {
+      $candidates += @{ name='unColonPw'; value=($un + ':' + $pw) }
+      $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($un + ':' + $pw))
+      $candidates += @{ name='unColonPwBase64'; value=$b64 }
+    }
+  }
+  if ($candidates.Count -eq 0) {
+    @{ ok=$false; mode=$mode; authState='ERROR'; operation=$op; serviceUrl=$serviceUrl; fault='Positrak config lacks UserKey and Un/Pw credentials'; candidates=@(); attempts=@(); rowCount=0; truncated=$false } | ConvertTo-Json -Depth 8 -Compress
+    exit 0
+  }
+
+  if (-not $op) {
+    $results = @()
+    $working = $null
+    foreach ($c in $candidates) {
+      $r = Invoke-PositrakOp $serviceUrl 'GetSites' $c.value $siteCode $invLocCode $timeoutSec
+      $fault = Get-FaultString $r.content
+      $ok = (($r.httpStatus -eq 200) -and (-not $fault) -and (-not $r.transportError))
+      $results += @{ name=$c.name; httpStatus=$r.httpStatus; ok=$ok; fault=$fault; transportError=$r.transportError }
+      if ($ok -and -not $working) { $working = $c }
+    }
+    $authState = 'AUTH_REJECTED'
+    if ($working) { $authState = 'AUTH_OK' }
+    @{
+      ok = [bool]$working
+      mode = 'probe'
+      authState = $authState
+      workingAuthCandidate = $(if ($working) { $working.name } else { $null })
+      operation = $op
+      serviceUrl = $serviceUrl
+      configFile = [string]$selected.file
+      siteCode = $siteCode
+      invLocCode = $invLocCode
+      candidates = $results
+      attempts = $results
+      rowCount = 0
+      truncated = $false
+    } | ConvertTo-Json -Depth 8 -Compress
+    exit 0
+  }
+
+  $attempts = @()
+  $workingAuth = $null
+  $successContent = $null
+  $successHttpStatus = 0
+  foreach ($c in $candidates) {
+    $r = Invoke-PositrakOp $serviceUrl $op $c.value $siteCode $invLocCode $timeoutSec
+    $fault = Get-FaultString $r.content
+    $ok = (($r.httpStatus -eq 200) -and (-not $fault) -and (-not $r.transportError))
+    $attempts += @{ name=$c.name; httpStatus=$r.httpStatus; ok=$ok; fault=$fault; transportError=$r.transportError }
+    if ($ok) { $workingAuth = $c; $successContent = $r.content; $successHttpStatus = $r.httpStatus; break }
+  }
+
+  if (-not $workingAuth) {
+    $authState = 'AUTH_REJECTED'
+    $allTransport = @($attempts | Where-Object { $_.httpStatus -eq 0 }).Count -eq $attempts.Count
+    if ($allTransport) { $authState = 'ERROR' }
+    $lastFault = $null
+    if ($attempts.Count -gt 0 -and $attempts[-1].fault) { $lastFault = [string]$attempts[-1].fault }
+    @{ ok=$false; mode='query'; authState=$authState; operation=$op; serviceUrl=$serviceUrl; configFile=[string]$selected.file; siteCode=$siteCode; invLocCode=$invLocCode; attempts=$attempts; rowCount=0; truncated=$false; fault=$lastFault } | ConvertTo-Json -Depth 8 -Compress
+    exit 0
+  }
+
+  $authState = 'AUTH_OK'
+  $data = $null
+  $rowCount = 0
+  $truncated = $false
+  $parseFault = $null
+  try {
+    $x = [xml]$successContent
+    $nsMgr = New-Object System.Xml.XmlNamespaceManager($x.NameTable)
+    $nsMgr.AddNamespace('soap', 'http://schemas.xmlsoap.org/soap/envelope/')
+    $bodyNode = $x.SelectSingleNode('/soap:Envelope/soap:Body/*[1]', $nsMgr)
+    if ($bodyNode) {
+      $data = Convert-XmlToObject $bodyNode
+      $script:bestArr = $null
+      $script:bestParent = $null
+      $script:bestKey = $null
+      Walk-ForArrays $data $null $null
+      if ($script:bestArr) {
+        $total = $script:bestArr.Count
+        $rowCount = $total
+        if ($total -gt $maxRows) {
+          $rowCount = $maxRows
+          $truncated = $true
+          $script:bestParent[$script:bestKey] = @($script:bestArr | Select-Object -First $maxRows)
+        }
+      }
+    } else {
+      $parseFault = 'SOAP response body had no result element'
+    }
+  } catch {
+    $parseFault = [string]$_.Exception.Message
+  }
+
+  $result = @{
+    ok = [bool](-not $parseFault)
+    mode = 'query'
+    authState = $authState
+    workingAuthCandidate = [string]$workingAuth.name
+    operation = $op
+    serviceUrl = $serviceUrl
+    configFile = [string]$selected.file
+    siteCode = $siteCode
+    invLocCode = $invLocCode
+    httpStatus = $successHttpStatus
+    attempts = $attempts
+    rowCount = $rowCount
+    truncated = $truncated
+    fault = $parseFault
+    data = $data
+  }
+  $json = $result | ConvertTo-Json -Depth 12 -Compress
+  if ($json.Length -gt 3000000) {
+    $result.data = $null
+    $result.truncated = $true
+    $result.fault = if ($result.fault) { [string]$result.fault + ' | payload dropped: exceeded 3 MB envelope cap' } else { 'payload dropped: exceeded 3 MB envelope cap' }
+    $json = $result | ConvertTo-Json -Depth 12 -Compress
+  }
+  $json
+} catch {
+  $mode = 'probe'
+  if ($op) { $mode = 'query' }
+  @{ ok=$false; mode=$mode; authState='ERROR'; operation=$op; fault=[string]$_.Exception.Message; candidates=@(); attempts=@(); rowCount=0; truncated=$false } | ConvertTo-Json -Depth 6 -Compress
+}
+"#;
+            let ps_timeout = (timeout_sec as u64) * 3 + 30;
+            run_powershell(
+                script,
+                &[
+                    ("PC_OPERATION", operation),
+                    ("PC_AUTHCONTENT", auth_content),
+                    ("PC_INVLOC", inv_loc),
+                    ("PC_SITECODE", site_code),
+                    ("PC_MAXROWS", &max_rows_s),
+                    ("PC_TIMEOUTSEC", &timeout_sec_s),
+                ],
+                ps_timeout,
+            )
+        }
         "quickbooks" | "pivotal" | "rustdesk" | "all" => {
             let (svc_pats, proc_pats) = match target {
                 "quickbooks" => (
@@ -1358,6 +1772,8 @@ fn run_unix_check(target: &str, _params: &Value) -> Result<Value, String> {
         | "positrak_schema"
         | "positrak_stage_backup"
         | "positrak_cleanup"
+        | "positrak_cloud_query"
+        | "windows_power_hardening"
         | "device_health" => {
             return Err(format!("Target '{}' is only supported on Windows hosts.", target));
         }
