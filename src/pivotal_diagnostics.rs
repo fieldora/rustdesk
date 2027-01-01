@@ -27,6 +27,8 @@ use std::time::{Duration, Instant};
 const DEFAULT_DIAGNOSTICS_URL: &str = "https://app.pivotalfsm.com/api/agent-support/diagnostics";
 const DEFAULT_ENROLL_URL: &str = "https://app.pivotalfsm.com/api/agent-support/request";
 const POLL_INTERVAL_SECS: u64 = 20;
+const ACTIVE_POLL_INTERVAL_SECS: u64 = 2;
+const ACTIVE_BURST_WINDOW_SECS: u64 = 180;
 
 static STARTED: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "windows")]
@@ -366,6 +368,7 @@ fn poller_loop() {
     };
 
     let endpoint = diagnostics_endpoint();
+    let mut active_until: Option<Instant> = None;
 
     loop {
         let device_token = match load_or_create_device_token() {
@@ -387,6 +390,9 @@ fn poller_loop() {
                 let Some(job) = poll_for_job(&client, &endpoint, &device_id, &device_token) else {
                     break;
                 };
+                // Enter adaptive burst polling (2s for 3 minutes) so multi-step
+                // support investigations complete in ~2s instead of 20s per turn.
+                active_until = Some(Instant::now() + Duration::from_secs(ACTIVE_BURST_WINDOW_SECS));
                 let job_id = job.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
                 let target = job
                     .get("target")
@@ -423,7 +429,14 @@ fn poller_loop() {
             }
         }
 
-        std::thread::sleep(Duration::from_secs(POLL_INTERVAL_SECS));
+        let sleep_secs = match active_until {
+            Some(until) if Instant::now() < until => ACTIVE_POLL_INTERVAL_SECS,
+            _ => {
+                active_until = None;
+                POLL_INTERVAL_SECS
+            }
+        };
+        std::thread::sleep(Duration::from_secs(sleep_secs));
     }
 }
 
