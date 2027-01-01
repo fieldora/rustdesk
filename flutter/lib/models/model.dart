@@ -998,31 +998,37 @@ class FfiModel with ChangeNotifier {
     reconnect(parent.target!.dialogManager, sessionId, false);
   }
 
-  /// Auto-retry check for "Remote desktop is offline" error.
+  /// Auto-retry check for transient connection errors (offline, relay drop, reboot).
   /// returns true to auto-retry, false otherwise.
   bool shouldAutoRetryOnOffline(
     String type,
     String title,
     String text,
   ) {
+    final retryableText = text == 'Remote desktop is offline' ||
+        text == 'Reset by the peer' ||
+        text == 'Connection closed' ||
+        text == 'Deadline has elapsed' ||
+        text == 'Connection reset' ||
+        text == 'Failed to connect via rendezvous server' ||
+        text == 'Failed to connect via relay server';
     if (type == 'error' &&
         title == 'Connection Error' &&
-        text == 'Remote desktop is offline' &&
+        retryableText &&
         _pi.isSet.isTrue) {
-      // Auto retry for ~30s (server's peer offline threshold) when controlled peer's account changes
-      // (e.g., signout, switch user, login into OS) causes temporary offline via websocket/tcp connection.
-      // The actual wait may exceed 30s (e.g., 20s elapsed + 16s next retry = 36s), which is acceptable
-      // since the controlled side reconnects quickly after account changes.
+      // Auto retry for up to 120s so sessions survive customer reboots, UAC service
+      // restarts, self_update swaps, and transient relay/Wi-Fi drops without forcing
+      // support to click Reconnect manually.
       // Uses time-based check instead of _reconnects count because user can manually retry.
       // https://github.com/rustdesk/rustdesk/discussions/14048
       if (_offlineReconnectStartTime == null) {
-        // First offline, record time and start retry
+        // First disconnect, record time and start retry
         _offlineReconnectStartTime = DateTime.now();
         return true;
       } else {
         final elapsed =
             DateTime.now().difference(_offlineReconnectStartTime!).inSeconds;
-        if (elapsed < 30) {
+        if (elapsed < 120) {
           return true;
         }
       }

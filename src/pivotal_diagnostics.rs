@@ -29,6 +29,8 @@ const DEFAULT_ENROLL_URL: &str = "https://app.pivotalfsm.com/api/agent-support/r
 const POLL_INTERVAL_SECS: u64 = 20;
 
 static STARTED: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "windows")]
+static POWER_HARDENED_ON_START: AtomicBool = AtomicBool::new(false);
 
 pub fn start_background_poller() {
     if STARTED.swap(true, Ordering::SeqCst) {
@@ -287,6 +289,70 @@ fn ensure_unattended_enrollment(client: &reqwest::blocking::Client, device_id: &
     escrow_and_set_password(client, device_id, &password, &marker_path, &notes);
 }
 
+/// On-demand enrollment repair: always generates a fresh permanent password,
+/// escrows it to PivotalFSM FIRST, and only then applies it locally and writes
+/// `enrolled:<device_id>`. Never runs on QuickSupport.
+fn force_repair_unattended_enrollment(
+    client: &reqwest::blocking::Client,
+    device_id: &str,
+) -> Result<Value, String> {
+    if crate::common::is_pivotal_quick_support() {
+        return Err("Enrollment repair is disabled for One-Time QuickSupport.".to_string());
+    }
+    if device_id.trim().is_empty() {
+        return Err("Device Support ID is not initialized yet.".to_string());
+    }
+    let marker_path = Config::path("pivotal_enrolled_v1");
+    if marker_path.as_os_str().is_empty() {
+        return Err("Could not resolve enrollment marker path.".to_string());
+    }
+    let password = generate_unattended_password();
+    let notes = format!(
+        "On-demand enrollment repair by PivotalFSM Remote v{}",
+        crate::VERSION
+    );
+    if !escrow_and_set_password(client, device_id, &password, &marker_path, &notes) {
+        return Err(
+            "Failed to escrow or apply the new unattended password; existing password was left unchanged."
+                .to_string(),
+        );
+    }
+    Ok(json!({
+        "hostname": machine_hostname(),
+        "target": "repair_enrollment",
+        "deviceId": device_id,
+        "repaired": true,
+        "unattendedEnrolled": unattended_enrolled(),
+        "appVersion": crate::VERSION,
+    }))
+}
+
+/// Best-effort one-time AC power hardening on Full Installer startup (Windows).
+/// Zeroes AC standby/hibernate and lid-close-on-AC without touching battery (DC).
+#[cfg(target_os = "windows")]
+fn ensure_windows_power_hardening_once() {
+    if crate::common::is_pivotal_quick_support() {
+        return;
+    }
+    if POWER_HARDENED_ON_START.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    match run_windows_check("windows_power_hardening", &json!({})) {
+        Ok(val) => {
+            log::info!(
+                "pivotal_diagnostics: startup AC power hardening checked: {}",
+                val
+            );
+        }
+        Err(e) => {
+            log::warn!(
+                "pivotal_diagnostics: startup AC power hardening failed (non-fatal): {}",
+                e
+            );
+        }
+    }
+}
+
 fn poller_loop() {
     let client = match reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(25))
@@ -314,6 +380,8 @@ fn poller_loop() {
         let device_id = Config::get_id();
         if !device_id.is_empty() {
             ensure_unattended_enrollment(&client, &device_id);
+            #[cfg(target_os = "windows")]
+            ensure_windows_power_hardening_once();
             // Drain consecutive queued jobs immediately before sleeping
             for _ in 0..5 {
                 let Some(job) = poll_for_job(&client, &endpoint, &device_id, &device_token) else {
@@ -334,7 +402,7 @@ fn poller_loop() {
                 // job so a laptop sleep cannot kill a long extraction mid-run.
                 #[cfg(windows)]
                 let _wake_lock = crate::platform::windows::WakeLock::new(false, true, false);
-                let (success, result, err_msg) = match run_allowlisted_check(target, &params) {
+                let (success, result, err_msg) = match run_allowlisted_check(&client, &device_id, target, &params) {
                     Ok(val) => (true, Some(val), None),
                     Err(e) => (false, None, Some(e)),
                 };
@@ -582,7 +650,15 @@ fn upload_staged_backups(backups: &[Value], upload_url: &str) -> Vec<Value> {
     results
 }
 
-fn run_allowlisted_check(target: &str, params: &Value) -> Result<Value, String> {
+fn run_allowlisted_check(
+    client: &reqwest::blocking::Client,
+    device_id: &str,
+    target: &str,
+    params: &Value,
+) -> Result<Value, String> {
+    if target == "repair_enrollment" {
+        return force_repair_unattended_enrollment(client, device_id);
+    }
     if target == "self_update" {
         if crate::common::is_pivotal_quick_support() {
             return Err("Auto-update is disabled for One-Time QuickSupport.".to_string());
@@ -1125,6 +1201,19 @@ if ($instReg) {
   }
 }
 
+$rustdeskServices = @(Get-Service -ErrorAction SilentlyContinue | Where-Object { $_.Name -like '*RustDesk*' -or $_.Name -like '*PivotalFSM*' } | ForEach-Object {
+  [PSCustomObject]@{ name=$_.Name; status=$_.Status.ToString(); startType=$_.StartType.ToString() }
+})
+$rustdeskServiceInstalled = ($rustdeskServices.Count -gt 0)
+$rustdeskServiceRunning = (@($rustdeskServices | Where-Object { $_.status -eq 'Running' }).Count -gt 0)
+
+function Get-PowerAcIndex($sub, $alias) {
+  $out = powercfg /query SCHEME_CURRENT $sub $alias 2>$null
+  $m = ($out | Select-String 'Current AC Power Setting Index: 0x([0-9a-f]+)')
+  if ($m -and $m.Matches.Count -gt 0) { return [Convert]::ToInt32($m.Matches[0].Groups[1].Value, 16) }
+  return $null
+}
+
 [PSCustomObject]@{
   hostname=$env:COMPUTERNAME
   target='device_health'
@@ -1138,6 +1227,13 @@ if ($instReg) {
   drives=$drives
   sqlServices=$sqlServices
   sqlVersions=$sqlVersions
+  rustdeskServices=$rustdeskServices
+  rustdeskServiceInstalled=$rustdeskServiceInstalled
+  rustdeskServiceRunning=$rustdeskServiceRunning
+  uacPromptVisible=$rustdeskServiceRunning
+  powerAcStandbySec=(Get-PowerAcIndex 'SUB_SLEEP' 'STANDBYIDLE')
+  powerAcHibernateSec=(Get-PowerAcIndex 'SUB_SLEEP' 'HIBERNATEIDLE')
+  powerAcLidAction=(Get-PowerAcIndex 'SUB_BUTTONS' 'LIDACTION')
 } | ConvertTo-Json -Depth 5 -Compress
 "#;
             run_powershell(script, &[], 60)
@@ -1656,6 +1752,14 @@ try {
     }
     $authState = 'AUTH_REJECTED'
     if ($working) { $authState = 'AUTH_OK' }
+    $availableConfigs = @($cfgs | ForEach-Object {
+      @{
+        file = [string]$_.file
+        serviceUrl = [string]$_.serviceUrl
+        siteCode = [string]$_.siteCode
+        invLocCode = [string]$_.invLocCode
+      }
+    })
     @{
       ok = [bool]$working
       mode = 'probe'
@@ -1666,6 +1770,7 @@ try {
       configFile = [string]$selected.file
       siteCode = $siteCode
       invLocCode = $invLocCode
+      availableConfigs = $availableConfigs
       candidates = $results
       attempts = $results
       rowCount = 0
@@ -1936,6 +2041,267 @@ if ($isBinary) {
                 90,
             )
         }
+        "positrak_cloud_export" => {
+            let default_ops = vec![
+                "GetSites".to_string(),
+                "GetCompanyInfo".to_string(),
+                "GetAllParts".to_string(),
+                "GetAllAccounts".to_string(),
+                "GetSuppliers".to_string(),
+            ];
+            let ops: Vec<String> = match params.get("operations").and_then(|v| v.as_array()) {
+                Some(arr) if !arr.is_empty() => arr
+                    .iter()
+                    .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                    .filter(|s| !s.is_empty())
+                    .take(25)
+                    .collect(),
+                _ => default_ops,
+            };
+            if ops.is_empty() {
+                return Err("operations must contain at least one read-only Get* operation".to_string());
+            }
+            for op in &ops {
+                let valid = op.len() <= 64
+                    && op.starts_with("Get")
+                    && op
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_');
+                if !valid {
+                    return Err(format!(
+                        "Invalid read-only operation '{}' (must match Get[A-Za-z0-9_]+)",
+                        op
+                    ));
+                }
+            }
+            let auth_content = params.get("authContent").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let inv_loc = params.get("invLocCode").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let site_code = params.get("siteCode").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let export_path = params
+                .get("exportPath")
+                .and_then(|v| v.as_str())
+                .unwrap_or(r"C:\ProgramData\PivotalFSM\Migration")
+                .trim();
+            if !is_safe_windows_path(export_path) {
+                return Err(format!("Unsafe exportPath: {}", export_path));
+            }
+            for (label, value) in [("invLocCode", inv_loc), ("siteCode", site_code)] {
+                if !value.is_empty()
+                    && (value.len() > 32
+                        || !value
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+                {
+                    return Err(format!("Invalid {} parameter", label));
+                }
+            }
+            if auth_content.len() > 4096 {
+                return Err("authContent exceeds 4096 characters".to_string());
+            }
+            let upload_url = params
+                .get("uploadUrl")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty());
+            if let Some(u) = upload_url {
+                if !is_safe_upload_url(u) {
+                    return Err("uploadUrl must be an HTTPS URL to an approved storage host".to_string());
+                }
+            }
+            let auto_cleanup = params
+                .get("autoCleanup")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let timeout_sec = params
+                .get("timeoutSec")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(90)
+                .clamp(10, 300);
+            let ops_csv = ops.join(",");
+            let timeout_sec_s = timeout_sec.to_string();
+            let script = r#"
+$ErrorActionPreference = 'Stop'
+$NS = 'http://www.positrak.com/webservices'
+$ops = @($env:PC_OPERATIONS -split ',' | Where-Object { $_ })
+$authOverride = [string]$env:PC_AUTHCONTENT
+$invLocOverride = [string]$env:PC_INVLOC
+$siteOverride = [string]$env:PC_SITECODE
+$exportRoot = [string]$env:PC_EXPORT_PATH
+$timeoutSec = [int]$env:PC_TIMEOUTSEC
+
+function Esc([string]$s) {
+  if ($null -eq $s) { return '' }
+  return [System.Security.SecurityElement]::Escape($s)
+}
+
+function Invoke-PositrakRaw($url, $opName, $auth, $site, $inv, $timeout) {
+  $body = '<web:' + $opName + ' xmlns:web="' + $NS + '"><web:authContent>' + (Esc $auth) + '</web:authContent><web:invLocCode>' + (Esc $inv) + '</web:invLocCode><web:siteCode>' + (Esc $site) + '</web:siteCode></web:' + $opName + '>'
+  $envelope = '<?xml version="1.0" encoding="utf-8"?><soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Body>' + $body + '</soap:Body></soap:Envelope>'
+  try {
+    $resp = Invoke-WebRequest -Uri $url -Method Post -Body $envelope -ContentType 'text/xml; charset=utf-8' -Headers @{ 'SOAPAction' = "$NS/$opName" } -TimeoutSec $timeout -UseBasicParsing
+    return @{ httpStatus = [int]$resp.StatusCode; content = [string]$resp.Content; transportError = '' }
+  } catch {
+    $status = 0
+    $content = ''
+    try {
+      if ($_.Exception.Response) {
+        $status = [int]$_.Exception.Response.StatusCode
+        $reader = New-Object System.IO.StreamReader($_.Exception.Response.GetResponseStream())
+        $content = $reader.ReadToEnd()
+      }
+    } catch { }
+    return @{ httpStatus = $status; content = $content; transportError = [string]$_.Exception.Message }
+  }
+}
+
+function Get-FaultString($content) {
+  if ($content -and $content -match '(?s)<faultstring[^>]*>(.*?)</faultstring>') { return [string]$matches[1] }
+  return $null
+}
+
+$cfgDir = 'C:\Positrak\Configurations'
+$cfgs = @()
+if (Test-Path -LiteralPath $cfgDir) {
+  foreach ($f in @(Get-ChildItem -LiteralPath $cfgDir -Filter *.xml -File -ErrorAction SilentlyContinue)) {
+    try {
+      $x = [xml](Get-Content -LiteralPath $f.FullName -Raw)
+      $node = $x.config
+      if (-not $node) { continue }
+      $cfgs += @{ file=[string]$f.FullName; serviceUrl=[string]$node.ServiceUrl; userKey=[string]$node.UserKey; un=[string]$node.Un; pw=[string]$node.Pw; siteCode=[string]$node.SiteCode; invLocCode=[string]$node.InvLocCode }
+    } catch { }
+  }
+}
+$cloudCfgs = @($cfgs | Where-Object { $_.serviceUrl -like '*proservice.positrak.com*' })
+$pool = if ($cloudCfgs.Count -gt 0) { $cloudCfgs } else { $cfgs }
+$selected = $null
+if ($siteOverride -or $invLocOverride) {
+  $m = @($pool | Where-Object { ((-not $siteOverride) -or ($_.siteCode -eq $siteOverride)) -and ((-not $invLocOverride) -or ($_.invLocCode -eq $invLocOverride)) })
+  if ($m.Count -gt 0) { $selected = $m[0] }
+}
+if (-not $selected -and $pool.Count -gt 0) { $selected = $pool[0] }
+if (-not $selected) {
+  [PSCustomObject]@{ hostname=$env:COMPUTERNAME; target='positrak_cloud_export'; ok=$false; error=("No Positrak config found under " + $cfgDir); backups=@() } | ConvertTo-Json -Depth 5 -Compress
+  exit 0
+}
+
+$serviceUrl = [string]$selected.serviceUrl
+$siteCode = if ($siteOverride) { $siteOverride } else { [string]$selected.siteCode }
+$invLocCode = if ($invLocOverride) { $invLocOverride } else { [string]$selected.invLocCode }
+$candidates = @()
+if ($authOverride) {
+  $candidates += @{ name='explicit'; value=$authOverride }
+} else {
+  if ($selected.userKey) { $candidates += @{ name='userKey'; value=[string]$selected.userKey } }
+  if ($selected.un -and $selected.pw) {
+    $candidates += @{ name='unColonPw'; value=([string]$selected.un + ':' + [string]$selected.pw) }
+    $candidates += @{ name='unColonPwBase64'; value=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([string]$selected.un + ':' + [string]$selected.pw)) }
+  }
+}
+
+$working = $null
+foreach ($c in $candidates) {
+  $probe = Invoke-PositrakRaw $serviceUrl 'GetSites' $c.value $siteCode $invLocCode 25
+  $fault = Get-FaultString $probe.content
+  if ($probe.httpStatus -eq 200 -and -not $fault -and -not $probe.transportError) { $working = $c; break }
+}
+if (-not $working) {
+  [PSCustomObject]@{ hostname=$env:COMPUTERNAME; target='positrak_cloud_export'; ok=$false; authState='AUTH_REJECTED'; serviceUrl=$serviceUrl; siteCode=$siteCode; invLocCode=$invLocCode; backups=@() } | ConvertTo-Json -Depth 5 -Compress
+  exit 0
+}
+
+$stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMdd_HHmmss')
+$outDir = Join-Path $exportRoot ("positrak-cloud-" + $siteCode + "-" + $stamp)
+New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+
+$backups = @()
+$results = @()
+foreach ($opName in $ops) {
+  $r = Invoke-PositrakRaw $serviceUrl $opName $working.value $siteCode $invLocCode $timeoutSec
+  $fault = Get-FaultString $r.content
+  $ok = ($r.httpStatus -eq 200 -and -not $fault -and -not $r.transportError)
+  if ($ok) {
+    $fileName = ($siteCode + "_" + $invLocCode + "_" + $opName + ".xml.gz")
+    $outPath = Join-Path $outDir $fileName
+    $rawBytes = [Text.Encoding]::UTF8.GetBytes($r.content)
+    $fs = [IO.File]::Create($outPath)
+    try {
+      $gz = New-Object System.IO.Compression.GZipStream($fs, [System.IO.Compression.CompressionLevel]::Optimal)
+      try { $gz.Write($rawBytes, 0, $rawBytes.Length) } finally { $gz.Dispose() }
+    } finally { $fs.Dispose() }
+    $fi = Get-Item -LiteralPath $outPath
+    $hash = (Get-FileHash -LiteralPath $outPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $backups += [PSCustomObject]@{
+      operation = $opName
+      path = $outPath
+      fileName = $fileName
+      rawBytes = $rawBytes.Length
+      sizeBytes = $fi.Length
+      sizeMB = [math]::Round($fi.Length / 1MB, 3)
+      sha256 = $hash
+    }
+    $results += [PSCustomObject]@{ operation=$opName; ok=$true; httpStatus=$r.httpStatus; rawBytes=$rawBytes.Length; gzipBytes=$fi.Length; sha256=$hash }
+  } else {
+    $results += [PSCustomObject]@{ operation=$opName; ok=$false; httpStatus=$r.httpStatus; fault=$fault; transportError=$r.transportError }
+  }
+}
+
+[PSCustomObject]@{
+  hostname = $env:COMPUTERNAME
+  target = 'positrak_cloud_export'
+  ok = (@($results | Where-Object { $_.ok }).Count -gt 0)
+  authState = 'AUTH_OK'
+  workingAuthCandidate = $working.name
+  serviceUrl = $serviceUrl
+  configFile = [string]$selected.file
+  siteCode = $siteCode
+  invLocCode = $invLocCode
+  exportDir = $outDir
+  operations = $results
+  backups = $backups
+} | ConvertTo-Json -Depth 6 -Compress
+"#;
+            let mut staged = run_powershell(
+                script,
+                &[
+                    ("PC_OPERATIONS", &ops_csv),
+                    ("PC_AUTHCONTENT", auth_content),
+                    ("PC_INVLOC", inv_loc),
+                    ("PC_SITECODE", site_code),
+                    ("PC_EXPORT_PATH", export_path),
+                    ("PC_TIMEOUTSEC", &timeout_sec_s),
+                ],
+                1200,
+            )?;
+            if let Some(u) = upload_url {
+                let backups = staged
+                    .get("backups")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let upload_results = upload_staged_backups(&backups, u);
+                let all_ok = !upload_results.is_empty()
+                    && upload_results
+                        .iter()
+                        .all(|r| r.get("ok").and_then(|v| v.as_bool()) == Some(true));
+                staged["uploads"] = json!(upload_results);
+                staged["allUploadsSucceeded"] = json!(all_ok);
+                if auto_cleanup && all_ok && is_safe_cleanup_path(export_path) {
+                    if let Some(dir) = staged.get("exportDir").and_then(|v| v.as_str()) {
+                        if is_safe_cleanup_path(dir) {
+                            match run_windows_check("positrak_cleanup", &json!({ "exportPath": dir })) {
+                                Ok(c) => {
+                                    staged["autoCleanup"] = c;
+                                }
+                                Err(e) => {
+                                    staged["autoCleanupError"] = json!(e);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(staged)
+        }
         other => Err(format!("Unsupported diagnostic target: {}", other)),
     }
 }
@@ -1950,6 +2316,7 @@ fn run_unix_check(target: &str, _params: &Value) -> Result<Value, String> {
         | "positrak_stage_backup"
         | "positrak_cleanup"
         | "positrak_cloud_query"
+        | "positrak_cloud_export"
         | "windows_power_hardening"
         | "device_health"
         | "list_dir"
