@@ -426,6 +426,40 @@ fn is_safe_cleanup_path(p: &str) -> bool {
         || norm.starts_with(r"c:\pivotalmigration\")
 }
 
+/// Phase 1 of the invisible-agent build-out: bounded read reach. The server
+/// already allowlists roots in /api/sa/support/remote/diagnostics.ts, but the
+/// agent re-checks so a job queued by any other path (or an older server) still
+/// cannot walk the whole disk. Keep this list in sync with ALLOWED_READ_ROOTS.
+const ALLOWED_READ_ROOTS: [&str; 6] = [
+    r"c:\programdata\pivotalfsm",
+    r"c:\program files\pivotalfsm",
+    r"c:\program files (x86)\pivotalfsm",
+    r"c:\pivotalmigration",
+    r"c:\users",
+    r"c:\windows\temp",
+];
+
+fn is_safe_read_path(p: &str) -> bool {
+    if !is_safe_windows_path(p) {
+        return false;
+    }
+    let norm = p.trim().trim_end_matches('\\').to_ascii_lowercase();
+    ALLOWED_READ_ROOTS.iter().any(|root| {
+        norm == *root || norm.starts_with(&format!("{}\\", root))
+    })
+}
+
+/// Job params arrive as JSON strings because the queueing API stores params as a
+/// string map, so accept either shape and clamp to a safe range.
+fn param_num(params: &Value, key: &str, default: u64, max: u64) -> u64 {
+    let parsed = match params.get(key) {
+        Some(v) if v.is_u64() => v.as_u64(),
+        Some(v) if v.is_string() => v.as_str().and_then(|s| s.trim().parse::<u64>().ok()),
+        _ => None,
+    };
+    parsed.unwrap_or(default).clamp(1, max)
+}
+
 fn is_safe_sql_ident(s: &str, allow_backslash: bool) -> bool {
     let trimmed = s.trim();
     if trimmed.is_empty() || trimmed.len() > 128 {
@@ -1759,6 +1793,149 @@ try {
             );
             run_powershell(&script, &[], 60)
         }
+        "list_dir" | "read_file" => {
+            let read_path = params
+                .get("path")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim())
+                .unwrap_or("");
+            if read_path.is_empty() {
+                return Err("path is required for list_dir and read_file.".to_string());
+            }
+            if !is_safe_read_path(read_path) {
+                return Err(format!(
+                    "path '{}' is not under an allowed read root: {}",
+                    read_path,
+                    ALLOWED_READ_ROOTS.join(", ")
+                ));
+            }
+
+            if target == "list_dir" {
+                let depth = param_num(params, "depth", 1, 3);
+                let max_entries = param_num(params, "maxEntries", 500, 1000);
+                let script = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+$root = $env:PC_READ_PATH
+$depth = [int]$env:PC_READ_DEPTH
+if ($depth -lt 1) { $depth = 1 }
+if ($depth -gt 3) { $depth = 3 }
+$maxEntries = [int]$env:PC_READ_MAXENTRIES
+if ($maxEntries -lt 1) { $maxEntries = 500 }
+if ($maxEntries -gt 1000) { $maxEntries = 1000 }
+if (-not (Test-Path -LiteralPath $root)) {
+  @{ ok=$false; target='list_dir'; path=$root; fault="Path not found" } | ConvertTo-Json -Depth 3 -Compress
+  exit 0
+}
+$entries = @()
+$truncated = $false
+$queue = @(@{ Path = $root; Depth = 0 })
+while ($queue.Count -gt 0 -and -not $truncated) {
+  $next = @()
+  foreach ($q in $queue) {
+    if ($q.Depth -ge $depth) { continue }
+    $room = $maxEntries - $entries.Count
+    if ($room -le 0) { $truncated = $true; break }
+    $kids = @(Get-ChildItem -LiteralPath $q.Path -Force -ErrorAction SilentlyContinue | Select-Object -First ($room + 1))
+    foreach ($k in $kids) {
+      if ($entries.Count -ge $maxEntries) { $truncated = $true; break }
+      $entries += [PSCustomObject]@{
+        path = $k.FullName
+        name = $k.Name
+        isDir = [bool]$k.PSIsContainer
+        sizeBytes = $(if ($k.PSIsContainer) { $null } else { $k.Length })
+        lastWriteUtc = $k.LastWriteTimeUtc.ToString('o')
+        depth = $q.Depth + 1
+      }
+      if (-not $k.PSIsContainer) { continue }
+      $next += @{ Path = $k.FullName; Depth = $q.Depth + 1 }
+    }
+    if ($truncated) { break }
+  }
+  $queue = $next
+}
+@{ ok=$true; target='list_dir'; path=$root; depth=$depth; maxEntries=$maxEntries; entryCount=$entries.Count; truncated=$truncated; entries=$entries } | ConvertTo-Json -Depth 5 -Compress
+"#;
+                return run_powershell(
+                    script,
+                    &[
+                        ("PC_READ_PATH", read_path),
+                        ("PC_READ_DEPTH", &depth.to_string()),
+                        ("PC_READ_MAXENTRIES", &max_entries.to_string()),
+                    ],
+                    90,
+                );
+            }
+
+            let max_bytes = param_num(params, "maxBytes", 131_072, 131_072);
+            let max_lines = param_num(params, "maxLines", 2000, 5000);
+            let script = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+$p = $env:PC_READ_PATH
+$maxBytes = [int]$env:PC_READ_MAXBYTES
+if ($maxBytes -lt 1) { $maxBytes = 131072 }
+if ($maxBytes -gt 131072) { $maxBytes = 131072 }
+$maxLines = [int]$env:PC_READ_MAXLINES
+if ($maxLines -lt 1) { $maxLines = 2000 }
+if ($maxLines -gt 5000) { $maxLines = 5000 }
+$f = Get-Item -LiteralPath $p -ErrorAction SilentlyContinue
+if (-not $f) {
+  @{ ok=$false; target='read_file'; path=$p; fault='File not found' } | ConvertTo-Json -Depth 3 -Compress
+  exit 0
+}
+if ($f.PSIsContainer) {
+  @{ ok=$false; target='read_file'; path=$p; fault='Path is a directory; use list_dir' } | ConvertTo-Json -Depth 3 -Compress
+  exit 0
+}
+$sizeBytes = $f.Length
+$readLen = [math]::Min($sizeBytes, $maxBytes)
+$fs = [System.IO.File]::Open($p, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+try {
+  $buf = New-Object byte[] $readLen
+  $read = $fs.Read($buf, 0, $readLen)
+} finally { $fs.Dispose() }
+$chunk = $buf[0..([math]::Max($read - 1, 0))]
+$hasBom = ($read -ge 3 -and $chunk[0] -eq 0xEF -and $chunk[1] -eq 0xBB -and $chunk[2] -eq 0xBF)
+$isBinary = $false
+$probeLen = [math]::Min($read, 4096)
+for ($i = 0; $i -lt $probeLen; $i++) { if ($chunk[$i] -eq 0) { $isBinary = $true; break } }
+$encoding = 'utf-8'
+$content = ''
+$linesRead = 0
+$linesTruncated = $false
+if ($isBinary) {
+  $encoding = 'base64'
+  $content = [System.Convert]::ToBase64String($chunk)
+} else {
+  $enc = New-Object System.Text.UTF8Encoding($false)
+  $text = $enc.GetString($chunk)
+  $allLines = @($text -split "`r`n|`n|`r")
+  if ($allLines.Count -gt $maxLines) {
+    $linesTruncated = $true
+    $linesRead = $maxLines
+    $content = (@($allLines | Select-Object -First $maxLines) -join "`n")
+  } else {
+    $linesRead = $allLines.Count
+    $content = $text
+  }
+}
+@{
+  ok=$true; target='read_file'; path=$p; sizeBytes=$sizeBytes
+  bytesReturned=$read; bytesTruncated=($read -lt $sizeBytes)
+  encoding=$encoding; hasBom=$hasBom
+  linesRead=$linesRead; linesTruncated=$linesTruncated
+  content=$content
+} | ConvertTo-Json -Depth 4 -Compress
+"#;
+            run_powershell(
+                script,
+                &[
+                    ("PC_READ_PATH", read_path),
+                    ("PC_READ_MAXBYTES", &max_bytes.to_string()),
+                    ("PC_READ_MAXLINES", &max_lines.to_string()),
+                ],
+                90,
+            )
+        }
         other => Err(format!("Unsupported diagnostic target: {}", other)),
     }
 }
@@ -1774,7 +1951,9 @@ fn run_unix_check(target: &str, _params: &Value) -> Result<Value, String> {
         | "positrak_cleanup"
         | "positrak_cloud_query"
         | "windows_power_hardening"
-        | "device_health" => {
+        | "device_health"
+        | "list_dir"
+        | "read_file" => {
             return Err(format!("Target '{}' is only supported on Windows hosts.", target));
         }
         _ => {}
